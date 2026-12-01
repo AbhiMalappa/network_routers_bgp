@@ -7,7 +7,8 @@ formula.
 All lag/window features are per-device (grouped by `dt.entity.network:device`)
 and strictly backward-looking (the current bucket's own value is excluded via
 `shift(1)` before any window/expanding calculation is applied), except
-`recently_rebooted_24h/_48h` (a point-in-time flag on the current row).
+`recently_rebooted_24h/_48h` and the `_stuck_reading`/`_out_of_range`
+diagnostic flags (point-in-time on the current row).
 
 ## Shared constants
 
@@ -25,43 +26,66 @@ and strictly backward-looking (the current bucket's own value is excluded via
 
 ## Metric groups
 
-`LEVEL_METRICS` + `SPREAD_STAT_METRICS` (the Dynatrace raw-metric columns:
-CPU, memory, traffic, interface errors/discards, peer_count, optical power,
-bias current, module/chassis temp, `snow_ticket_count`, plus the std/range
-spread-stat columns) split into three groups by data shape, each with its
-own treatment:
+Every Dynatrace raw metric considered for trend/z-score/volatility
+treatment splits into three groups by data shape, each with its own
+treatment:
 
-- **Group A** (continuous, severely outlier-contaminated): `ifcsTrafficIn_bps`,
+- **Group A** (18 columns, continuous but severely outlier-contaminated by
+  a rare within-device glitch reading): `ifcsTrafficIn_bps`,
   `ifcsTrafficOut_bps`, `traffic_in_min_in_bin`, `traffic_in_max_in_bin`,
   `traffic_out_min_in_bin`, `traffic_out_max_in_bin`, `traffic_in_std`,
-  `traffic_out_std`, `traffic_in_range`, `traffic_out_range`.
-- **Group B** (zero-inflated counts and per-bucket worst/spread snapshots):
-  split further into three treatments, see below.
-- **Group C** (everything else in LEVEL_METRICS/SPREAD_STAT_METRICS, 33
-  columns — no evidence of Group A's problem, kept on the original mean/std
-  treatment): `max_cpu_usage`, `avg_cpu_usage`, `memory_utilization_avg`,
-  `interfaces_with_errors_data`, `interfaces_with_discards_data`,
-  `interfaces_with_data`, `traffic_in_samples`, `traffic_out_samples`,
-  `discards_samples`, `peer_count`, `peers_with_data`,
-  `worst_established_time`, `power_worst_dBm`, `power_best_dBm`,
-  `power_avg_dBm`, `tx_power_worst_dBm`, `rx_power_worst_dBm`,
-  `bias_current_worst_mA`, `bias_current_min_mA`, `bias_current_avg_mA`,
-  `module_temp_worst_C`, `module_temp_min_C`, `module_temp_avg_C`,
-  `chassis_temp_worst_C`, `chassis_temp_min_C`, `chassis_temp_avg_C`,
-  `temp_value`, `power_range_dBm`, `power_volatility_std`,
-  `power_volatility_range`, `bias_current_range_mA`, `module_temp_range_C`,
-  `chassis_temp_range_C`.
+  `traffic_out_std`, `traffic_in_range`, `traffic_out_range`,
+  `worst_interface_bps_in_avg`, `worst_interface_bps_in_max`,
+  `worst_interface_bps_out_avg`, `worst_interface_bps_out_max`,
+  `worst_interface_util_out_avg_pct`, `worst_interface_util_out_peak_pct`,
+  `power_volatility_std`, `power_volatility_range`.
+- **Group B** (46 columns, zero-inflated counts and per-bucket worst/
+  spread snapshots): no trend/z-score/volatility at all. Splits further
+  into three treatments, see below.
+- **Group C** (43 columns, everything else — no evidence of Group A's
+  problem, kept on the original mean/std treatment): `max_cpu_usage`,
+  `avg_cpu_usage`, `memory_utilization_avg`, `cpu_samples`,
+  `memory_samples`, `memory_util_max_in_bin`, `interfaces_with_errors_in_
+  data`, `interfaces_with_discards_in_data`, `interfaces_with_traffic_in_
+  data`, `interfaces_with_errors_out_data`, `interfaces_with_discards_out_
+  data`, `interfaces_with_traffic_out_data`, `worst_interface_util_in_avg_
+  pct`, `worst_interface_util_in_peak_pct`, `interfaces_with_data`,
+  `traffic_in_samples`, `traffic_out_samples`, `discards_in_samples`,
+  `discards_out_samples`, `peer_count`, `peers_with_data`, `worst_
+  established_time`, `power_worst_dBm`, `power_best_dBm`, `power_avg_dBm`,
+  `tx_power_worst_dBm`, `rx_power_worst_dBm`, `optics_sensors_with_data`,
+  `optic_sensors_with_data`, `bias_current_worst_mA`, `bias_current_min_
+  mA`, `bias_current_avg_mA`, `module_temp_worst_C`, `module_temp_min_C`,
+  `module_temp_avg_C`, `chassis_temp_worst_C`, `chassis_temp_min_C`,
+  `chassis_temp_avg_C`, `temp_value`, `power_range_dBm`, `bias_current_
+  range_mA`, `module_temp_range_C`, `chassis_temp_range_C`.
 
-Group B's three sub-treatments:
-- **Counts** (6): `total_interface_errors`, `total_interface_discards`,
-  `num_interfaces_with_errors`, `num_interfaces_with_discards`,
-  `abnormal_interface_count`, `snow_ticket_count`.
-- **Worst/spread-of-a-bucket snapshots** (5): `worst_interface_errors`,
-  `worst_interface_discards`, `discards_min_in_bin`, `discards_max_in_bin`,
-  `discards_std`.
-- **Redundant, no lag** (1): `discards_range` (exactly
-  `discards_max_in_bin − discards_min_in_bin`, carries no information beyond
-  those two columns).
+Group B's three sub-treatments (46 columns total):
+- **Counts** (20): `total_interface_errors_in`, `total_interface_errors_
+  out`, `total_interface_discards_in`, `total_interface_discards_out`,
+  `num_interfaces_with_errors_in`, `num_interfaces_with_errors_out`,
+  `num_interfaces_with_discards_in`, `num_interfaces_with_discards_out`,
+  `abnormal_interface_count`, `snow_ticket_count`, `cpu_high_samples`,
+  `cpu_very_high_samples`, `interfaces_with_invalid_slots_in`,
+  `interfaces_with_invalid_slots_out`, `interfaces_changed_state`,
+  `optics_abnormal_sensors`, `rx_dark_sensors`, `tx_dark_sensors`,
+  `traffic_in_invalid_slots`, `traffic_out_invalid_slots`.
+- **Worst/spread-of-a-bucket snapshots** (24): `worst_interface_errors_
+  in`, `worst_interface_errors_out`, `worst_interface_discards_in`,
+  `worst_interface_discards_out`, `discards_in_min_in_bin`, `discards_in_
+  max_in_bin`, `discards_out_min_in_bin`, `discards_out_max_in_bin`,
+  `discards_in_std`, `discards_out_std`, `worst_interface_errors_in_max_
+  15m`, `worst_interface_errors_out_max_15m`, `worst_interface_discards_
+  in_max_15m`, `worst_interface_discards_out_max_15m`, `worst_interface_
+  errors_in_per_gb`, `worst_interface_errors_out_per_gb`, `worst_
+  interface_discards_in_per_gb`, `worst_interface_discards_out_per_gb`,
+  `max_interface_errors_in_nonzero_samples`, `max_interface_errors_out_
+  nonzero_samples`, `max_interface_discards_in_nonzero_samples`, `max_
+  interface_discards_out_nonzero_samples`, `worst_interface_down_
+  samples`, `worst_peer_flap_count`.
+- **Redundant, no lag** (2): `discards_in_range`, `discards_out_range`
+  (each exactly `..._max_in_bin − ..._min_in_bin` for its own direction,
+  carries no information beyond those two columns).
 
 ## Definitions
 
@@ -71,8 +95,7 @@ buckets, min 10 valid). Computed via the closed-form OLS slope formula —
 `(n·Σxy − Σx·Σy) / (n·Σx² − (Σx)²)`, with every sum a plain rolling sum of a
 row-position index masked to align with valid values — not a per-window
 regression call, so it stays fully vectorized.
-Applies to: Group A and Group C (i.e. every LEVEL_METRICS/SPREAD_STAT_METRICS
-column except Group B).
+Applies to: Group A and Group C (61 columns total).
 
 ### `_zscore_vs_own_history` (Group C)
 `(current value − baseline_mean) / (baseline_std + 1e-9)`, where
@@ -100,9 +123,9 @@ window).
 ### `_prior_24h` / `_prior_7d` (SUM lag)
 Rolling **sum** of prior values over the trailing 24h (6-bucket, min 4) or
 7d (42-bucket, min 40) window.
-Applies to: Group B's 6 count columns, the 59 Splunk log-derived base
+Applies to: Group B's 20 count columns, the 59 Splunk log-derived base
 columns, `device_flap_count`, `valid_flap_count`, `num_peers_flapped`,
-`peer_down_sample_count`, the 10 hardware abnormal flags +
+`peer_down_sample_count`, the 11 hardware abnormal flags +
 `any_hardware_abnormal` rollup, `recently_rebooted_24h`/`_48h`,
 `restart_flag`, and the 4 `_stuck_reading` flags.
 
@@ -112,26 +135,18 @@ version above. Chosen over SUM or mean/median because these columns are
 already a max/min/spread snapshot *within* one bucket — summing or
 averaging per-bucket extremes across time doesn't have a clean "total" or
 "typical" interpretation, while a rolling max preserves the intended
-"worst reading seen recently" meaning. Named `_max_prior_24h/_7d`, not the
-plain `_prior_24h/_7d` SUM-lag naming — that suffix already means "SUM"
-for every other count-shaped column in this pipeline, and reusing it here
-would make the same suffix silently mean two different things depending on
-which column it's attached to.
-Applies to: Group B's 5 worst/spread-snapshot columns.
+"worst reading seen recently" meaning.
+Applies to: Group B's 24 worst/spread-snapshot columns.
 
 ### `_prior_7d_avg` (AVG lag)
 Rolling **mean** of prior values over the trailing 7d (42-bucket, min 40)
 window only — no 24h AVG variant exists anywhere in the pipeline.
-Applies to: `flap_concentration`, `error_rate`, `discard_rate` — all three
-are already-normalized ratios, where SUM/max wouldn't make sense and the
-richer zscore/slope treatment doesn't apply either.
+Applies to: `flap_concentration`, `error_rate_in`, `error_rate_out`,
+`discard_rate_in`, `discard_rate_out` — all are already-normalized ratios,
+where SUM/max wouldn't make sense and the richer zscore/slope treatment
+doesn't apply either.
 
-### Coverage features (one set per `has_X_data` flag, 14 flags:
-`has_health_data`, `has_interface_data`, `has_interface_oper_data`,
-`has_traffic_volatility_data`, `has_bgp_data`, `has_optical_power_data`,
-`has_optical_power_volatility_data`, `has_optical_bias_data`,
-`has_optical_temp_data`, `has_fan_state_data`, `has_device_temp_data`,
-`has_fan_tray_data`, `has_fru_power_data`, `has_power_supply_data`)
+### Coverage features (one set per `has_X_data` flag, 20 flags)
 - `_missing_bins_prior_24h` / `_prior_7d`: count of prior bins in that window
   where `has_X_data` was False. Looser than the SUM lag above — only 1 valid
   bucket required (`min_periods=1`), by design, so a device's very first
@@ -141,6 +156,25 @@ richer zscore/slope treatment doesn't apply either.
 - `_hours_since_last_real_reading`: hours between the current bucket's
   `time_utc` and the most recent PRIOR bucket where `has_X_data` was True
   (forward-filled per device, then shifted by 1).
+
+11 flags are simple row-presence (did this device have a row at all for
+that query): `has_health_data`, `has_cpu_memory_duration_data`, `has_
+traffic_volatility_data`, `has_bgp_data`, `has_optical_bias_data`, `has_
+optical_temp_data`, `has_fan_state_data`, `has_device_temp_data`, `has_
+fan_tray_data`, `has_fru_power_data`, `has_power_supply_data`.
+
+9 flags are derived from a guard COUNT field being `> 0` (row presence
+alone can't tell a device that reported real data from one whose row
+exists with the guard field at 0): `has_interface_errors_in_data` (from
+`interfaces_with_errors_in_data`), `has_interface_discards_in_data` (from
+`interfaces_with_discards_in_data`), `has_interface_traffic_in_data` (from
+`interfaces_with_traffic_in_data`), `has_interface_errors_out_data` (from
+`interfaces_with_errors_out_data`), `has_interface_discards_out_data`
+(from `interfaces_with_discards_out_data`), `has_interface_traffic_out_
+data` (from `interfaces_with_traffic_out_data`), `has_interface_oper_
+data` (from `interfaces_with_data`), `has_optical_power_data` (from
+`optics_sensors_with_data`), `has_optical_power_volatility_data` (from
+`optic_sensors_with_data`).
 
 ### `recently_rebooted_24h` / `_48h`
 `uptime_hrs < 24` / `< 48`, evaluated on the **current** row — a
@@ -159,19 +193,24 @@ deliberately: imbalance alone can't distinguish "nothing happened" from
 `interface_churn_total` carries the magnitude that `interface_churn_imbalance`
 can't.
 
-### `error_rate` / `discard_rate`
-`total_interface_errors / (ifcsTrafficIn_bps + ifcsTrafficOut_bps + 1)`, and
-the same with `total_interface_discards`. Point-in-time ratio on the current
-row (the `+1` avoids divide-by-zero). Gets the `_prior_7d_avg` lag above.
+### `error_rate_in` / `error_rate_out` / `discard_rate_in` / `discard_rate_out`
+`total_interface_errors_in / (ifcsTrafficIn_bps + 1)`, `total_interface_
+errors_out / (ifcsTrafficOut_bps + 1)`, and the same pattern with
+`total_interface_discards_in/out`. Point-in-time ratio on the current row
+(the `+1` avoids divide-by-zero), kept direction-matched (in-errors over
+in-traffic, out-errors over out-traffic) rather than combined — in vs. out
+can mean different problems (receive-path vs. transmit-path), so mixing
+directions in one ratio would blur that distinction. Each gets the
+`_prior_7d_avg` lag above.
 
 ### `any_hardware_abnormal`
-`max(skipna=True)` across the 9 real hardware fault flags (excludes
+`max(skipna=True)` across the 10 real hardware fault flags (excludes
 `any_interface_abnormal`) — equivalent to a logical OR across 0/1 flags.
-Gets the SUM lag above, alongside the 10 individual flags: `any_interface_
-abnormal`, `bias_abnormal_any`, `temp_abnormal_any`,
-`chassis_temp_abnormal_any`, `fan_notPresent_any`, `fan_abnormal_any`,
-`fan_tray_abnormal`, `fru_power_abnormal_any`, `ps_notPresent_any`,
-`ps_abnormal_any`.
+Gets the SUM lag above, alongside the 11 individual flags: `any_interface_
+abnormal`, `bias_abnormal_any`, `temp_abnormal_any`, `chassis_temp_
+abnormal_any`, `fan_notPresent_any`, `fan_abnormal_any`, `fan_tray_
+abnormal`, `fru_power_abnormal_any`, `ps_notPresent_any`, `ps_abnormal_
+any`, `optics_abnormal_any`.
 
 ### `_stuck_reading` flags (4: `bias_current_avg_mA`, `power_avg_dBm`,
 `module_temp_avg_C`, `temp_value`)
@@ -187,7 +226,7 @@ Point-in-time diagnostic flag marking an optical-power floor violation
 
 ## Cross-table: every Dynatrace metric × derived feature
 
-| Metric | `_slope_prior_48h` | z-score variant | std/MAD variant | `_prior_24h/_7d` (SUM) | `_max_prior_24h/_7d` (MAX) | `_prior_7d_avg` | other |
+| Metric | `_slope_prior_48h` | z-score variant | std/MAD variant | SUM lag | MAX lag | `_prior_7d_avg` | other |
 |---|---|---|---|---|---|---|---|
 | **Group A** |
 | `ifcsTrafficIn_bps` | yes | `_mad_zscore_vs_own_history` | `_mad_prior_24h/_7d` | no | no | no | — |
@@ -200,39 +239,93 @@ Point-in-time diagnostic flag marking an optical-power floor violation
 | `traffic_out_std` | yes | `_mad_zscore_vs_own_history` | `_mad_prior_24h/_7d` | no | no | no | — |
 | `traffic_in_range` | yes | `_mad_zscore_vs_own_history` | `_mad_prior_24h/_7d` | no | no | no | — |
 | `traffic_out_range` | yes | `_mad_zscore_vs_own_history` | `_mad_prior_24h/_7d` | no | no | no | — |
-| **Group B -- counts** |
-| `total_interface_errors` | no | no | no | yes | no | no | — |
-| `total_interface_discards` | no | no | no | yes | no | no | — |
-| `num_interfaces_with_errors` | no | no | no | yes | no | no | — |
-| `num_interfaces_with_discards` | no | no | no | yes | no | no | — |
+| `worst_interface_bps_in_avg` | yes | `_mad_zscore_vs_own_history` | `_mad_prior_24h/_7d` | no | no | no | — |
+| `worst_interface_bps_in_max` | yes | `_mad_zscore_vs_own_history` | `_mad_prior_24h/_7d` | no | no | no | — |
+| `worst_interface_bps_out_avg` | yes | `_mad_zscore_vs_own_history` | `_mad_prior_24h/_7d` | no | no | no | — |
+| `worst_interface_bps_out_max` | yes | `_mad_zscore_vs_own_history` | `_mad_prior_24h/_7d` | no | no | no | — |
+| `worst_interface_util_out_avg_pct` | yes | `_mad_zscore_vs_own_history` | `_mad_prior_24h/_7d` | no | no | no | — |
+| `worst_interface_util_out_peak_pct` | yes | `_mad_zscore_vs_own_history` | `_mad_prior_24h/_7d` | no | no | no | — |
+| `power_volatility_std` | yes | `_mad_zscore_vs_own_history` | `_mad_prior_24h/_7d` | no | no | no | — |
+| `power_volatility_range` | yes | `_mad_zscore_vs_own_history` | `_mad_prior_24h/_7d` | no | no | no | — |
+| **Group B — counts** |
+| `total_interface_errors_in` | no | no | no | yes | no | no | — |
+| `total_interface_errors_out` | no | no | no | yes | no | no | — |
+| `total_interface_discards_in` | no | no | no | yes | no | no | — |
+| `total_interface_discards_out` | no | no | no | yes | no | no | — |
+| `num_interfaces_with_errors_in` | no | no | no | yes | no | no | — |
+| `num_interfaces_with_errors_out` | no | no | no | yes | no | no | — |
+| `num_interfaces_with_discards_in` | no | no | no | yes | no | no | — |
+| `num_interfaces_with_discards_out` | no | no | no | yes | no | no | — |
 | `abnormal_interface_count` | no | no | no | yes | no | no | — |
 | `snow_ticket_count` | no | no | no | yes | no | no | — |
-| **Group B -- worst/spread-of-a-bucket snapshots** |
-| `worst_interface_errors` | no | no | no | no | yes | no | — |
-| `worst_interface_discards` | no | no | no | no | yes | no | — |
-| `discards_min_in_bin` | no | no | no | no | yes | no | — |
-| `discards_max_in_bin` | no | no | no | no | yes | no | — |
-| `discards_std` | no | no | no | no | yes | no | — |
-| **Group B -- redundant** |
-| `discards_range` | no | no | no | no | no | no | no lag at all -- exactly `discards_max_in_bin - discards_min_in_bin` |
+| `cpu_high_samples` | no | no | no | yes | no | no | — |
+| `cpu_very_high_samples` | no | no | no | yes | no | no | — |
+| `interfaces_with_invalid_slots_in` | no | no | no | yes | no | no | — |
+| `interfaces_with_invalid_slots_out` | no | no | no | yes | no | no | — |
+| `interfaces_changed_state` | no | no | no | yes | no | no | — |
+| `optics_abnormal_sensors` | no | no | no | yes | no | no | — |
+| `rx_dark_sensors` | no | no | no | yes | no | no | — |
+| `tx_dark_sensors` | no | no | no | yes | no | no | — |
+| `traffic_in_invalid_slots` | no | no | no | yes | no | no | — |
+| `traffic_out_invalid_slots` | no | no | no | yes | no | no | — |
+| **Group B — worst/spread-of-a-bucket snapshots** |
+| `worst_interface_errors_in` | no | no | no | no | yes | no | — |
+| `worst_interface_errors_out` | no | no | no | no | yes | no | — |
+| `worst_interface_discards_in` | no | no | no | no | yes | no | — |
+| `worst_interface_discards_out` | no | no | no | no | yes | no | — |
+| `discards_in_min_in_bin` | no | no | no | no | yes | no | — |
+| `discards_in_max_in_bin` | no | no | no | no | yes | no | — |
+| `discards_out_min_in_bin` | no | no | no | no | yes | no | — |
+| `discards_out_max_in_bin` | no | no | no | no | yes | no | — |
+| `discards_in_std` | no | no | no | no | yes | no | — |
+| `discards_out_std` | no | no | no | no | yes | no | — |
+| `worst_interface_errors_in_max_15m` | no | no | no | no | yes | no | — |
+| `worst_interface_errors_out_max_15m` | no | no | no | no | yes | no | — |
+| `worst_interface_discards_in_max_15m` | no | no | no | no | yes | no | — |
+| `worst_interface_discards_out_max_15m` | no | no | no | no | yes | no | — |
+| `worst_interface_errors_in_per_gb` | no | no | no | no | yes | no | — |
+| `worst_interface_errors_out_per_gb` | no | no | no | no | yes | no | — |
+| `worst_interface_discards_in_per_gb` | no | no | no | no | yes | no | — |
+| `worst_interface_discards_out_per_gb` | no | no | no | no | yes | no | — |
+| `max_interface_errors_in_nonzero_samples` | no | no | no | no | yes | no | — |
+| `max_interface_errors_out_nonzero_samples` | no | no | no | no | yes | no | — |
+| `max_interface_discards_in_nonzero_samples` | no | no | no | no | yes | no | — |
+| `max_interface_discards_out_nonzero_samples` | no | no | no | no | yes | no | — |
+| `worst_interface_down_samples` | no | no | no | no | yes | no | — |
+| `worst_peer_flap_count` | no | no | no | no | yes | no | — |
+| **Group B — redundant** |
+| `discards_in_range` | no | no | no | no | no | no | no lag at all -- exactly `discards_in_max_in_bin - discards_in_min_in_bin` |
+| `discards_out_range` | no | no | no | no | no | no | no lag at all -- exactly `discards_out_max_in_bin - discards_out_min_in_bin` |
 | **Group C** |
 | `max_cpu_usage` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | — |
 | `avg_cpu_usage` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | — |
 | `memory_utilization_avg` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | — |
-| `interfaces_with_errors_data` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | — |
-| `interfaces_with_discards_data` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | — |
-| `interfaces_with_data` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | — |
+| `cpu_samples` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | — |
+| `memory_samples` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | — |
+| `memory_util_max_in_bin` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | — |
+| `interfaces_with_errors_in_data` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | also feeds `has_interface_errors_in_data` |
+| `interfaces_with_discards_in_data` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | also feeds `has_interface_discards_in_data` |
+| `interfaces_with_traffic_in_data` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | also feeds `has_interface_traffic_in_data` |
+| `interfaces_with_errors_out_data` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | also feeds `has_interface_errors_out_data` |
+| `interfaces_with_discards_out_data` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | also feeds `has_interface_discards_out_data` |
+| `interfaces_with_traffic_out_data` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | also feeds `has_interface_traffic_out_data` |
+| `worst_interface_util_in_avg_pct` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | — |
+| `worst_interface_util_in_peak_pct` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | — |
+| `interfaces_with_data` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | also feeds `has_interface_oper_data` |
 | `traffic_in_samples` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | — |
 | `traffic_out_samples` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | — |
-| `discards_samples` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | — |
+| `discards_in_samples` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | — |
+| `discards_out_samples` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | — |
 | `peer_count` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | — |
 | `peers_with_data` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | — |
-| `worst_established_time` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | known accepted imperfection -- same shape of skew as Group A on a small minority of devices, left unchanged (low feature importance) |
+| `worst_established_time` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | known accepted imperfection -- unbounded duration, same shape of per-device skew as Group A on a small minority of devices; left unchanged (low feature importance) |
 | `power_worst_dBm` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | also has `_out_of_range` flag, see below |
 | `power_best_dBm` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | — |
 | `power_avg_dBm` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | also has `_stuck_reading` flag, see below |
 | `tx_power_worst_dBm` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | also has `_out_of_range` flag, see below |
 | `rx_power_worst_dBm` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | also has `_out_of_range` flag, see below |
+| `optics_sensors_with_data` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | also feeds `has_optical_power_data` |
+| `optic_sensors_with_data` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | also feeds `has_optical_power_volatility_data` |
 | `bias_current_worst_mA` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | — |
 | `bias_current_min_mA` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | — |
 | `bias_current_avg_mA` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | also has `_stuck_reading` flag, see below |
@@ -244,14 +337,12 @@ Point-in-time diagnostic flag marking an optical-power floor violation
 | `chassis_temp_avg_C` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | — |
 | `temp_value` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | also has `_stuck_reading` flag, see below |
 | `power_range_dBm` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | also has `_out_of_range` flag, see below |
-| `power_volatility_std` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | — |
-| `power_volatility_range` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | — |
 | `bias_current_range_mA` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | — |
 | `module_temp_range_C` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | — |
 | `chassis_temp_range_C` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | — |
 | **BGP flap-related (own query, not in LEVEL_METRICS/SPREAD_STAT_METRICS)** |
 | `device_flap_count` | no | no | no | yes | no | no | — |
-| `valid_flap_count` | no | no | no | yes | no | no | restart-confirmed flaps zeroed out of device_flap_count |
+| `valid_flap_count` | no | no | no | yes | no | no | restart-confirmed flaps zeroed out of `device_flap_count` |
 | `num_peers_flapped` | no | no | no | yes | no | no | — |
 | `peer_down_sample_count` | no | no | no | yes | no | no | renamed from `any_peer_down_samples` |
 | `flap_concentration` | no | no | no | no | no | yes | — |
@@ -266,15 +357,13 @@ Point-in-time diagnostic flag marking an optical-power floor violation
 | `fru_power_abnormal_any` | no | no | no | yes | no | no | — |
 | `ps_notPresent_any` | no | no | no | yes | no | no | — |
 | `ps_abnormal_any` | no | no | no | yes | no | no | — |
-| `any_hardware_abnormal` | no | no | no | yes | no | no | OR-rollup of the 9 above (excludes `any_interface_abnormal`) |
-| **Coverage flags (14, own treatment)** |
+| `optics_abnormal_any` | no | no | no | yes | no | no | — |
+| `any_hardware_abnormal` | no | no | no | yes | no | no | OR-rollup of the 10 fault flags (excludes `any_interface_abnormal`) |
+| **Coverage flags (20, own treatment)** |
 | `has_health_data` | no | no | no | no | no | no | `_missing_bins_prior_24h/_7d`, `_bins_observed_lifetime`, `_hours_since_last_real_reading` |
-| `has_interface_data` | no | no | no | no | no | no | same as above |
-| `has_interface_oper_data` | no | no | no | no | no | no | same as above |
+| `has_cpu_memory_duration_data` | no | no | no | no | no | no | same as above |
 | `has_traffic_volatility_data` | no | no | no | no | no | no | same as above |
 | `has_bgp_data` | no | no | no | no | no | no | same as above |
-| `has_optical_power_data` | no | no | no | no | no | no | same as above |
-| `has_optical_power_volatility_data` | no | no | no | no | no | no | same as above |
 | `has_optical_bias_data` | no | no | no | no | no | no | same as above |
 | `has_optical_temp_data` | no | no | no | no | no | no | same as above |
 | `has_fan_state_data` | no | no | no | no | no | no | same as above |
@@ -282,6 +371,15 @@ Point-in-time diagnostic flag marking an optical-power floor violation
 | `has_fan_tray_data` | no | no | no | no | no | no | same as above |
 | `has_fru_power_data` | no | no | no | no | no | no | same as above |
 | `has_power_supply_data` | no | no | no | no | no | no | same as above |
+| `has_interface_errors_in_data` | no | no | no | no | no | no | same as above; guard-derived from `interfaces_with_errors_in_data > 0` |
+| `has_interface_discards_in_data` | no | no | no | no | no | no | same as above; guard-derived from `interfaces_with_discards_in_data > 0` |
+| `has_interface_traffic_in_data` | no | no | no | no | no | no | same as above; guard-derived from `interfaces_with_traffic_in_data > 0` |
+| `has_interface_errors_out_data` | no | no | no | no | no | no | same as above; guard-derived from `interfaces_with_errors_out_data > 0` |
+| `has_interface_discards_out_data` | no | no | no | no | no | no | same as above; guard-derived from `interfaces_with_discards_out_data > 0` |
+| `has_interface_traffic_out_data` | no | no | no | no | no | no | same as above; guard-derived from `interfaces_with_traffic_out_data > 0` |
+| `has_interface_oper_data` | no | no | no | no | no | no | same as above; guard-derived from `interfaces_with_data > 0` |
+| `has_optical_power_data` | no | no | no | no | no | no | same as above; guard-derived from `optics_sensors_with_data > 0` |
+| `has_optical_power_volatility_data` | no | no | no | no | no | no | same as above; guard-derived from `optic_sensors_with_data > 0` |
 | **Reboot / restart** |
 | `uptime_hrs` -> `recently_rebooted_24h` | no | no | no | yes | no | no | point-in-time flag + SUM lag |
 | `uptime_hrs` -> `recently_rebooted_48h` | no | no | no | yes | no | no | point-in-time flag + SUM lag |
@@ -289,9 +387,11 @@ Point-in-time diagnostic flag marking an optical-power floor violation
 | **Interface churn (built from the 59 Splunk log columns' down/up counts)** |
 | `interface_churn_imbalance` | no | no | no | n/a (derived at `""`/`_prior_24h`/`_prior_7d` from already-lagged down/up) | no | no | down - up |
 | `interface_churn_total` | no | no | no | n/a (derived at `""`/`_prior_24h`/`_prior_7d` from already-lagged down/up) | no | no | down + up |
-| **Error/discard rate (derived ratios)** |
-| `error_rate` | no | no | no | no | no | yes | errors / traffic |
-| `discard_rate` | no | no | no | no | no | yes | discards / traffic |
+| **Error/discard rate (derived ratios, direction-matched)** |
+| `error_rate_in` | no | no | no | no | no | yes | `total_interface_errors_in / (ifcsTrafficIn_bps + 1)` |
+| `error_rate_out` | no | no | no | no | no | yes | `total_interface_errors_out / (ifcsTrafficOut_bps + 1)` |
+| `discard_rate_in` | no | no | no | no | no | yes | `total_interface_discards_in / (ifcsTrafficIn_bps + 1)` |
+| `discard_rate_out` | no | no | no | no | no | yes | `total_interface_discards_out / (ifcsTrafficOut_bps + 1)` |
 | **Data-quality diagnostic flags** |
 | `bias_current_avg_mA_stuck_reading` | no | no | no | yes | no | no | point-in-time flag + SUM lag |
 | `power_avg_dBm_stuck_reading` | no | no | no | yes | no | no | point-in-time flag + SUM lag |
@@ -302,6 +402,6 @@ Point-in-time diagnostic flag marking an optical-power floor violation
 | `rx_power_worst_dBm_out_of_range` | no | no | no | no | no | no | point-in-time flag, diagnostic-only |
 | `power_range_dBm_out_of_range` | no | no | no | no | no | no | point-in-time flag, diagnostic-only |
 | **Static metadata (no derived feature)** |
-| `interface_count` | no | no | no | no | no | no | constant per device (0 of 1,510 devices change) -- no derived feature needed |
+| `interface_count` | no | no | no | no | no | no | constant per device -- no derived feature needed |
 | **Non-Dynatrace (Splunk-derived, for completeness)** |
 | 59 Splunk log-derived base columns | no | no | no | yes | no | no | — |

@@ -1,139 +1,78 @@
 """
 BGP flap prediction — Dynatrace device-level data: build + clean pipeline.
 
-Replaces the 2026-09-02 version of this script (3-file CSV pull:
-dql_utc_device_health/interface/bgp_*.csv + dql_device_metadata.csv). As of
-2026-09-29 the Dynatrace raw source is a 14-query parquet pull
-(data/raw/dql/parquet/dql_15query_parquet_*/, one month-range folder per
-pull), adding 11 new hardware-telemetry categories — interface operational
-status, traffic/discard volatility, optical power, optical bias current,
-optical module + chassis temperature, fan state, a device-level temperature
-sensor, fan tray status, FRU power status, power supply status — alongside
-the same device_health/interface/bgp signals the old CSV pull provided.
-device_metadata stays a separate CSV, unchanged.
+2026-12-01 rewrite for the re-pulled 16-query parquet source
+(data/raw/dql/parquet/dql_16query_parquet_*/, one month-range folder per
+pull — folder naming convention going forward). Replaces the 2026-09-29
+version of this script (14/15-query pull). See
+docs/raw_schema_mapping.md for the full old-vs-new column mapping this
+rewrite implements. Verified directly against the October 2026 sample pull
+(dql_16query_parquet_2026-10-01_2026-11-01/), not from the query files'
+comments alone.
 
-Verified before writing this (see the conversation this came from):
-  - Same device universe as the old CSV pull: entity IDs
-    (dt.entity.network:device) are 100% overlapping on the bgp table (999
-    devices both sides), same CUSTOM_DEVICE-* ID scheme.
-  - Same 4h bucket grid, 2026-06-01 -> 2026-09-01, zero fleet-wide gaps,
-    zero duplicate (entity, time) rows, identical schema across all three
-    monthly pulls, for every one of the 14 query tables.
-  - No column-name collisions across the 14 tables (besides the shared
-    entity/time key columns) — confirmed directly, not assumed.
-  - Unlike the old CSV export, these parquet files are already properly
-    typed (double/int64 throughout) — no %/thousands-comma string
-    artifacts, no "d."-prefixed duplicate-column export quirk. clean_numeric
-    is still applied to every non-key column as a defensive no-op (matches
-    dtype already, pd.to_numeric is a cheap pass-through), not because it's
-    known to be needed on this source — kept in case a future pull regresses.
-  - avg_hsrp_group (present in the old device_health pull) does not exist
-    in the new query_1 schema. Confirmed before dropping it silently:
-    zero-variance in the old data
-    (std=0.0, always 1.0 wherever populated) — real dead signal, not the
-    loss of anything a model could have used.
+What changed from the 14/15-query version:
+  1. query_2a (the old combined-in+out interface errors/discards/traffic
+     query, itself already split into _i_traffic/_ii_errors_discards
+     helper files) is retired. Replaced by query_2a_ii_in_errors_discards_
+     traffic and query_2a_ii_out_errors_discards_traffic -- in/out errors
+     and discards are never summed anymore (same reasoning this project
+     already applied to interface_churn_imbalance/_total: in vs. out can
+     mean different problems -- receive-path vs. transmit-path). Each also
+     adds per-interface traffic/utilization and within-bin burst fields
+     (`_max_15m`, `_nonzero_samples`, `_per_gb`) that didn't exist before.
+     _load_query_2a() and its two-file merge are gone -- both new queries
+     are now single files, loaded the normal way.
+  2. query_2c gains a device-level traffic average (ifcsTrafficIn_bps/Out_
+     bps keep their names -- query_2a-i is retired, device traffic now
+     comes from here) and splits discards_std/min_in_bin/max_in_bin/range
+     into _in/_out pairs, same reasoning as point 1.
+  3. New query: query_1b_cpu_memory_duration (CPU >40%/>50% 15m-slot
+     counts, max memory utilization in bin).
+  4. query_2b gains worst_interface_down_samples and interfaces_changed_
+     state, and its coverage field (interfaces_with_data) is now an actual
+     COUNT (interfaces that reported, non-VLAN/port-channel/virtual/
+     tunnel/loopback) rather than a boolean -- used below to derive
+     has_interface_oper_data more precisely than row presence alone could
+     (a row can be present with interfaces_with_data == 0, meaning the
+     query ran but zero interfaces reported -- that's "no data", not
+     "data"). query_2a-ii's three per-direction guard fields
+     (interfaces_with_{errors,discards,traffic}_{in,out}_data) get the
+     same treatment, one boolean each -- collapsing them into one flag per
+     query would hide which specific category is actually reporting, the
+     same reasoning the original has_X_data design already used across
+     hardware categories.
+  5. query_4a_i's -300dBm floor-bug artifact is GONE -- confirmed on the
+     October sample (power_worst_dBm range: -29.97 to -2.19, no artifacts).
+     Dynatrace now excludes dark ports server-side (rx_dark_sensors/
+     tx_dark_sensors) instead. The OPTICAL_POWER_DBM_FLOOR floor-check and
+     `_out_of_range` flags this script used to compute are REMOVED --
+     verified dead code against the new data, not guessed.
+  6. bias_current_avg_mA/module_temp_avg_C/chassis_temp_*/power_* unit
+     scales are now corrected upstream (Dynatrace-side fix) -- nothing to
+     change here, the raw values just arrive correct.
+  7. device_flap_count's SEMANTICS changed upstream (90s flap threshold,
+     was 300s; an established-check bug fixed) -- same column name,
+     different definition. Old (dql_15query_parquet_*) and new data are
+     NOT blended into one history for this reason -- this pipeline now
+     only reads dql_16query_parquet_* going forward. The old folders stay
+     on disk until a full re-pull replaces them, but this script no longer
+     looks for them.
+  8. query_4a_i/4a_ii gained the same row-can-exist-with-zero-guard
+     situation as point 4 (`optics_sensors_with_data` /
+     `optic_sensors_with_data` -- genuinely spelled inconsistently
+     upstream, singular vs. plural, not a typo here) -- caught during the
+     Stage 6 column-vetting pass, not in the original rewrite. Both moved
+     from SIMPLE_QUERY_TABLES to GUARD_FIELD_QUERY_TABLES; has_optical_
+     power_data / has_optical_power_volatility_data are now derived from
+     the guard count being > 0, not mere row presence.
 
-Pipeline:
-  1. Load each of the 14 queries — each spans every monthly pull folder
-     found under data/raw/dql/parquet/ (currently June/July/August 2026),
-     concatenated in filename order. Gap-free/dupe-free is asserted on
-     every run for every one of the 14 tables, not just checked once — same
-     discipline as the old pull, now applied 14x instead of 3x.
-  2. Clean numeric formatting (defensive no-op on this source, see above)
-     and use the already-UTC-tz-aware `time` column directly, renamed
-     time_utc — no string parsing needed, unlike the old CSV's
-     "%m/%d/%Y, %I:%M:%S %p" export format.
-  3. Outer join all 14 tables on (`dt.entity.network:device`, `time_utc`) —
-     a device/time bin present in only some of the 14 sources still
-     produces a row, NaN for the columns the other source(s) would supply.
-  4. Reindex each device to ITS OWN complete, regular 4h grid (own observed
-     min-to-max time, not the full pull window) — unchanged from the old
-     pipeline, same reasoning: every rolling/lag feature downstream counts
-     by row position, which silently spans more than the intended wall-
-     clock window if a bin is simply absent rather than present-with-NaN.
-  5. Left-join device_metadata on `dt.entity.network:device` == `id`
-     (unchanged source, unchanged identity-resolution logic — see
-     resolve_device_identity()).
-  6. has_X_data coverage flags — ONE PER TABLE (14 total, was 3). Device
-     hardware categories have wildly different real-world coverage (e.g.
-     fan_state reports for ~50 devices fleet-wide vs. power_supply_status
-     for ~1450) — collapsing that into one shared flag the way
-     has_health_data/has_interface_data/has_bgp_data did for the original
-     three would hide which specific hardware category is actually
-     reporting for a given device/bucket. A missing bin still reads as
-     "unknown", never as "confirmed no signal" — same discipline as before,
-     just applied to 11 more sources.
-  7. Derived flags — same three the old pipeline computed, unchanged logic
-     (flat_cpu_device, chronic_flap_window, restart_co_occurring_flap) plus
-     valid_flap_count — the source columns (avg_cpu_usage, device_flap_count,
-     restart_flag) have identical names in the new pull, so no change was
-     needed here beyond confirming that.
-  8. Stuck-reading detection + scoped nulling (2026-10-05) for four hardware-
-     telemetry "level" columns added by the 14-query pull: bias_current_avg_mA,
-     power_avg_dBm, module_temp_avg_C, temp_value. Checked empirically
-     (see the conversation this came from) that a frozen reading on one of
-     these is a narrow, per-sensor glitch — the device's BGP/interface/health
-     coverage looks normal around it — unlike flat_cpu_device, where the
-     SAME check (zero-variance) correlates with the device barely reporting
-     anything at all (7.5% BGP coverage vs. 69% fleet-wide, 93% also have a
-     frozen memory reading). That's why flat_cpu_device is left as a
-     row-level flag rather than fixed in place -- this pipeline doesn't drop
-     rows; any row-filtering is a model-specific decision downstream -- while
-     these four instead get a narrower, TIME-SCOPED fix: find_stuck_runs()
-     below detects each
-     qualifying run (>= STUCK_RUN_MIN_BUCKETS identical, non-zero, real
-     readings, consecutive on the device's own dense grid, bridging gaps of
-     up to GAP_TOLERANCE_BUCKETS) and nulls ONLY that metric's value for
-     ONLY those rows — not the row, not the device, not any other column.
-     Everything downstream (trend/z-score/volatility secondary features,
-     built from these same raw columns in build_secondary_features.py)
-     automatically
-     comes out NaN for the nulled window via the existing gap-tolerant
-     rolling logic, no separate handling needed there. A `{metric}_
-     stuck_reading` boolean marks which rows were nulled, for auditability —
-     kept in the final feature table as an ordinary column, same as
-     flat_cpu_device/chronic_flap_window/restart_co_occurring_flap.
-     Zero-valued readings are treated as "uninformative" for this check (same
-     as NaN) rather than as part of a stuck run, since 0 is a plausible real
-     state for all four (laser off, ambient-matched temp, etc.) and nulling a
-     genuine zero would destroy real signal — weakest-justified for temp_value/
-     module_temp_avg_C specifically, where 0 degrees is a real temperature
-     too, but kept for consistency across all four.
-  9. Optical power floor fix (2026-10-05) for power_worst_dBm, tx_power_
-     worst_dBm, rx_power_worst_dBm: readings occasionally go as low as
-     -300 dBm, which isn't a real optical power level — confirmed this is a
-     10*log10(near-zero-mW) artifact on a "no light" condition, not a real
-     reading (see the conversation this came from). A simple floor check
-     (OPTICAL_POWER_DBM_FLOOR = -40.0), not a run-length one like point 8 —
-     a single bad reading is enough, no consecutiveness required. Also nulls
-     power_range_dBm (a RAW column from the same query, computed
-     server-side as power_best_dBm - power_worst_dBm) wherever any of the
-     three worst-type columns is out of range, since it's confirmed to
-     inherit the same corruption directly from power_worst_dBm. power_best_
-     dBm and power_avg_dBm checked and left alone — they don't exhibit this
-     (a single bad sample drags down a "worst"/min aggregate but not a
-     best/avg one). `{col}_out_of_range` flags are diagnostic-only, kept in
-     the final feature table as ordinary columns, same as the
-     `_stuck_reading` flags.
-
-NaN-safety notes carried over unchanged from the prior version of this
-script (still apply, source format doesn't affect them):
-  - has_*_data flags go through astype("boolean").fillna(False).astype(bool)
-    both before AND after reindexing — an outer join/reindex upcasts a bool
-    column to object dtype to hold the introduced NaN (native numpy bool
-    can't hold NaN), and `~` on an object Series applies Python's bitwise ~
-    (True->-2, False->-1), not logical negation, if left as object dtype.
-    The astype("boolean") first (pandas' nullable dtype) avoids a
-    FutureWarning fillna raises when downcasting object dtype directly —
-    confirmed empirically that converting to "boolean" BEFORE fillna avoids
-    it while calling infer_objects() AFTER fillna does not (the warning
-    fires inside fillna itself, too late to head off by then).
-  - chronic_flap_window / restart_co_occurring_flap are nullable boolean
-    (pandas "boolean" dtype), explicitly set to NA (not False) wherever a
-    reindexed row is missing the source column(s) the flag depends on.
-  - valid_flap_count only zeroes device_flap_count when restart co-
-    occurrence is CONFIRMED true; if unknown, the real count is kept rather
-    than assumed-restart.
+Still unchanged from the 14-query version: the dense-grid reindex, the
+stuck-reading detection for bias_current_avg_mA/power_avg_dBm/module_temp_
+avg_C/temp_value (still a real check, not dead code -- only the optical
+floor-check was confirmed dead), flat_cpu_device/chronic_flap_window/
+restart_co_occurring_flap/valid_flap_count, and device_metadata (still the
+old CSV -- no new query_6 pull provided yet; devDescription-based firmware
+parsing is a separate, additive step once that lands).
 
 Output: data/processed/cleaned_device_level_data.parquet
 """
@@ -160,24 +99,15 @@ ENTITY_COL = "dt.entity.network:device"
 BUCKET_HOURS = 4
 
 CHRONIC_FLAP_THRESHOLD = 16  # full 4h window: every 15-min check flagged
+# NOTE: device_flap_count's flap threshold changed upstream (90s, was
+# 300s) -- this 16-per-bin chronic threshold hasn't been re-validated
+# against that new definition yet. Flagged, not changed here (same
+# category as the Downstream To-Do's "re-check CPU thresholds" item --
+# a tuning question, not a correctness bug).
 
-# Stuck-reading detection (see docstring point 8). GAP_TOLERANCE_BUCKETS is
-# the same value/meaning as build_secondary_features.py's constant of the
-# same name (how many consecutive missing buckets still count as "the same
-# window") — duplicated rather than imported, matching this file's existing
-# practice of not cross-importing across pipeline stages (BUCKET_HOURS is
-# duplicated the same way).
 GAP_TOLERANCE_BUCKETS = 2
 STUCK_RUN_MIN_BUCKETS = 30  # 5 days at the 4h grid
 STUCK_VALUE_METRICS = ["bias_current_avg_mA", "power_avg_dBm", "module_temp_avg_C", "temp_value"]
-
-# Optical power floor (see docstring point 9). No real transceiver reads
-# below roughly this; readings past it are a 10*log10(near-zero-mW) "no
-# light" artifact, not a real power level. A floor check, not a stuck-run
-# one: a single out-of-range reading is enough on its own, no run-length
-# requirement.
-OPTICAL_POWER_DBM_FLOOR = -40.0
-OPTICAL_POWER_WORST_COLS = ["power_worst_dBm", "tx_power_worst_dBm", "rx_power_worst_dBm"]
 
 METADATA_COLS = ["entity.name", "dt.dns_names", "router_type", "devType",
                   "model", "site_code", "interface_count", "network_type",
@@ -185,19 +115,15 @@ METADATA_COLS = ["entity.name", "dt.dns_names", "router_type", "devType",
 
 DUPLICATE_SENTINEL = "duplicate_values_found"
 
-# One entry per query in the 14-query pull. `flag` is the has_X_data
-# coverage-flag column name this table contributes — every one of the 14
-# gets its own, deliberately (see docstring point 6). Order here is also
-# merge order, chosen to match the old pipeline's health/interface/bgp-first
-# convention, then the new hardware categories grouped by query number.
-QUERY_TABLES = [
+# Tables whose coverage flag is simple row-presence (set True before the
+# outer join, fillna(False) after) -- the original has_X_data design,
+# unchanged. One flag per table, deliberately not collapsed across
+# hardware categories (see module docstring point 4).
+SIMPLE_QUERY_TABLES = [
     ("query_1_device_health", "has_health_data"),
-    ("query_2a_interface_traffic_errors_discards", "has_interface_data"),
-    ("query_2b_interface_oper_status", "has_interface_oper_data"),
+    ("query_1b_cpu_memory_duration", "has_cpu_memory_duration_data"),
     ("query_2c_traffic_discards_volatility", "has_traffic_volatility_data"),
     ("query_3_bgp_flap_target", "has_bgp_data"),
-    ("query_4a_i_optical_power", "has_optical_power_data"),
-    ("query_4a_ii_vol_optical_power_volatility", "has_optical_power_volatility_data"),
     ("query_4b_optical_bias_current", "has_optical_bias_data"),
     ("query_4c_optical_module_temp", "has_optical_temp_data"),
     ("query_5a_i_fan_state", "has_fan_state_data"),
@@ -206,6 +132,38 @@ QUERY_TABLES = [
     ("query_5b_fru_power_status", "has_fru_power_data"),
     ("query_5c_power_supply_status", "has_power_supply_data"),
 ]
+
+# Tables whose coverage flag(s) are derived from a guard COUNT field being
+# > 0, not mere row presence -- row presence alone can't tell a device
+# that reported real data from one whose row exists with the guard field
+# at 0 (query ran, zero interfaces/sensors reported). query_key -> list of
+# (flag_name, guard_column) pairs; one flag per guard field, same
+# don't-collapse reasoning as SIMPLE_QUERY_TABLES.
+GUARD_FIELD_QUERY_TABLES = {
+    "query_2a_ii_in_errors_discards_traffic": [
+        ("has_interface_errors_in_data", "interfaces_with_errors_in_data"),
+        ("has_interface_discards_in_data", "interfaces_with_discards_in_data"),
+        ("has_interface_traffic_in_data", "interfaces_with_traffic_in_data"),
+    ],
+    "query_2a_ii_out_errors_discards_traffic": [
+        ("has_interface_errors_out_data", "interfaces_with_errors_out_data"),
+        ("has_interface_discards_out_data", "interfaces_with_discards_out_data"),
+        ("has_interface_traffic_out_data", "interfaces_with_traffic_out_data"),
+    ],
+    "query_2b_interface_oper_status": [
+        ("has_interface_oper_data", "interfaces_with_data"),
+    ],
+    # optics_sensors_with_data (4a-i) / optic_sensors_with_data (4a-ii,
+    # genuinely spelled singular upstream -- not a typo here, see
+    # docs/raw_schema_mapping.md) are 0.08%/similar nonzero but CAN be 0,
+    # same row-can-exist-with-zero-guard situation as 2a-ii/2b above.
+    "query_4a_i_optical_power": [
+        ("has_optical_power_data", "optics_sensors_with_data"),
+    ],
+    "query_4a_ii_vol_optical_power_volatility": [
+        ("has_optical_power_volatility_data", "optic_sensors_with_data"),
+    ],
+}
 
 
 def clean_numeric(series: pd.Series) -> pd.Series:
@@ -219,49 +177,20 @@ def clean_numeric(series: pd.Series) -> pd.Series:
 
 def _load_single_query_files(query_key: str) -> pd.DataFrame:
     """Loads one query's raw files, concatenated across every monthly pull
-    folder found under RAW_PARQUET_DIR — glob on `dql_15query_*` rather than
-    a hardcoded folder name so a naming quirk in one pull (the first, June,
-    folder is literally misspelled "parquent" not "parquet") doesn't need
-    special-casing, and so a future new month is picked up automatically
-    without editing this script. Raises if nothing matches rather than
-    silently returning an empty table."""
-    pattern = os.path.join(RAW_PARQUET_DIR, "dql_15query_*", f"{query_key}_2026-*.parquet")
+    folder found under RAW_PARQUET_DIR -- glob on `dql_16query_parquet_*`
+    (the going-forward naming convention; the old `dql_15query_*` folders
+    are no longer read by this script -- see module docstring point 7).
+    Raises if nothing matches rather than silently returning an empty
+    table."""
+    pattern = os.path.join(RAW_PARQUET_DIR, "dql_16query_parquet_*", f"{query_key}_2026-*.parquet")
     files = sorted(glob.glob(pattern))
     if not files:
         raise FileNotFoundError(f"No files matched {pattern}")
     return pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
 
 
-def _load_query_2a() -> pd.DataFrame:
-    """query_2a is pulled as two column-wise halves, every month, with no
-    exceptions as of 2026-11-06 (confirmed directly: every monthly pull
-    folder under RAW_PARQUET_DIR now has a standalone query_2a_i_traffic
-    and query_2a_ii_errors_discards file — the June/July/August pulls that
-    used to carry both halves in one combined query_2a_interface_traffic_
-    errors_discards file were re-pulled in the split form and that combined
-    file removed, specifically so this function wouldn't need an old-vs-new
-    conditional) -- query_2a_i_traffic (ifcsTrafficIn_bps/Out_bps) and
-    query_2a_ii_errors_discards (interface error/discard aggregates --
-    per-interface worst/count/total schema). Outer-joined on (entity, time)
-    rather than concatenated, since they're column halves of the same rows,
-    not additional rows. Outer (not inner) in case either half is ever
-    incomplete relative to the other -- matches this project's general
-    preference for outer joins over silently dropping rows."""
-    i_df = _load_single_query_files("query_2a_i_traffic")
-    ii_df = _load_single_query_files("query_2a_ii_errors_discards")
-    return i_df.merge(ii_df, on=[ENTITY_COL, "time"], how="outer")
-
-
 def load_query_table(query_key: str) -> pd.DataFrame:
-    """Loads one of the 14 logical query tables. query_2a_interface_
-    traffic_errors_discards is physically two files per month (see
-    _load_query_2a()) merged into one logical table here; every other
-    query_key is a single file per month."""
-    if query_key == "query_2a_interface_traffic_errors_discards":
-        df = _load_query_2a()
-    else:
-        df = _load_single_query_files(query_key)
-
+    df = _load_single_query_files(query_key)
     df = df.rename(columns={"time": "time_utc"})
     if str(df["time_utc"].dt.tz) != "UTC":
         raise ValueError(f"{query_key}: expected time column already tz-aware UTC, got {df['time_utc'].dt.tz}")
@@ -392,7 +321,7 @@ def load_metadata() -> pd.DataFrame:
 
 
 def reindex_to_dense_grid(df: pd.DataFrame) -> pd.DataFrame:
-    """Per ENTITY_COL, fills in any 4h bucket missing from ALL 14 sources
+    """Per ENTITY_COL, fills in any 4h bucket missing from ALL sources
     (within that device's own observed min-to-max range) as an explicit
     NaN row, rather than leaving it silently absent."""
     filled = []
@@ -412,13 +341,14 @@ def _find_stuck_positions(values, gap_tolerance: int, min_run_buckets: int) -> l
     a qualifying stuck run.
 
     A reading is "real" if it's non-null and non-zero (0 is treated as
-    uninformative here, same as NaN — see docstring point 8 for why). A run
-    is a maximal stretch of real readings holding the EXACT SAME value,
-    consecutive on the device's own dense grid, where a gap of up to
-    `gap_tolerance` consecutive non-real (NaN/zero) buckets in the middle
-    does not break it (longer than that, it does). It qualifies once its
-    span (last real position - first real position + 1, i.e. wall-clock
-    buckets, including any bridged gap) reaches `min_run_buckets`.
+    uninformative here -- see module docstring; still a live check, only
+    the optical floor-check was retired). A run is a maximal stretch of
+    real readings holding the EXACT SAME value, consecutive on the
+    device's own dense grid, where a gap of up to `gap_tolerance`
+    consecutive non-real (NaN/zero) buckets in the middle does not break
+    it (longer than that, it does). It qualifies once its span (last real
+    position - first real position + 1, i.e. wall-clock buckets,
+    including any bridged gap) reaches `min_run_buckets`.
 
     Only the positions actually HOLDING the repeated value are marked —
     never the bridged NaN/zero positions in between, so a genuine zero
@@ -486,16 +416,21 @@ def compute_stuck_reading_masks(df: pd.DataFrame, metrics, gap_tolerance: int, m
 
 
 def build() -> pd.DataFrame:
-    flag_cols = [flag for _, flag in QUERY_TABLES]
+    simple_flags = [flag for _, flag in SIMPLE_QUERY_TABLES]
 
     merged = None
-    for key, flag in QUERY_TABLES:
+    for key, flag in SIMPLE_QUERY_TABLES:
         t = load_query_table(key)
         check_gap_free(t, key)
         t[flag] = True
         merged = t if merged is None else merged.merge(t, on=[ENTITY_COL, "time_utc"], how="outer")
 
-    for flag_col in flag_cols:
+    for key in GUARD_FIELD_QUERY_TABLES:
+        t = load_query_table(key)
+        check_gap_free(t, key)
+        merged = t if merged is None else merged.merge(t, on=[ENTITY_COL, "time_utc"], how="outer")
+
+    for flag_col in simple_flags:
         # An outer join upcasts bool to object dtype to hold the introduced
         # NaN (native numpy bool can't hold NaN) — fillna alone leaves it as
         # object-dtype Python bools, and `~` on an object Series applies
@@ -504,8 +439,16 @@ def build() -> pd.DataFrame:
         merged[flag_col] = merged[flag_col].astype("boolean").fillna(False).astype(bool)
 
     merged = reindex_to_dense_grid(merged)
-    for flag_col in flag_cols:
+    for flag_col in simple_flags:
         merged[flag_col] = merged[flag_col].astype("boolean").fillna(False).astype(bool)
+
+    # Guard-field-derived flags: computed AFTER reindexing too, since a
+    # reindexed (previously entirely-missing) row has NaN for the guard
+    # column, which should read as False/no-data -- same end state as a
+    # row that was present with the guard field genuinely at 0.
+    for key, pairs in GUARD_FIELD_QUERY_TABLES.items():
+        for flag_col, guard_col in pairs:
+            merged[flag_col] = (merged[guard_col].fillna(0) > 0)
 
     meta = load_metadata()
     merged = merged.merge(meta[["id"] + METADATA_COLS], left_on=ENTITY_COL, right_on="id", how="left")
@@ -521,43 +464,17 @@ def build() -> pd.DataFrame:
 
     # Stuck-reading detection + scoped nulling for the four hardware-
     # telemetry level columns checked empirically to be narrow, per-sensor
-    # glitches rather than a flat_cpu_device-style whole-device symptom —
-    # see docstring point 8. Unlike flat_cpu_device, this does NOT drop the
-    # row/device: only the specific metric's value, for the specific rows
-    # inside a qualifying stuck run, is nulled. The `_stuck_reading` flags
-    # are diagnostic-only, kept as ordinary columns in the final feature
-    # table for auditability of what got nulled.
+    # glitches rather than a flat_cpu_device-style whole-device symptom.
+    # This does NOT drop the row/device: only the specific metric's value,
+    # for the specific rows inside a qualifying stuck run, is nulled. The
+    # `_stuck_reading` flags are diagnostic-only, kept as ordinary columns
+    # in the final feature table for auditability of what got nulled.
     stuck_masks = compute_stuck_reading_masks(
         merged, STUCK_VALUE_METRICS, GAP_TOLERANCE_BUCKETS, STUCK_RUN_MIN_BUCKETS
     )
     for metric, mask in stuck_masks.items():
         merged[f"{metric}_stuck_reading"] = mask
         merged.loc[mask, metric] = float("nan")
-
-    # Optical power floor fix (see docstring point 9). power_worst_dBm /
-    # tx_power_worst_dBm / rx_power_worst_dBm occasionally read down to
-    # -300 dBm on a "no light" condition — confirmed this is a
-    # 10*log10(near-zero-mW) artifact, not a real reading (no real
-    # transceiver reads below OPTICAL_POWER_DBM_FLOOR). power_range_dBm is
-    # a RAW column from the same query (query_4a_i_optical_power), computed
-    # server-side as power_best_dBm - power_worst_dBm — confirmed
-    # empirically (see the conversation this came from) that it inherits
-    # the same corruption whenever power_worst_dBm does (e.g.
-    # power_worst_dBm=-203.29 -> power_range_dBm=203.29, exactly their
-    # difference), so it's nulled alongside the three floor-violating
-    # columns rather than independently range-checked. power_best_dBm and
-    # power_avg_dBm were checked and do NOT exhibit this (the corruption is
-    # specific to "worst"/min-of-window aggregates, which a single bad
-    # sample can drag arbitrarily low — best/avg aren't dominated by one
-    # sample the same way).
-    out_of_range_mask = pd.Series(False, index=merged.index)
-    for col in OPTICAL_POWER_WORST_COLS:
-        bad = merged[col] < OPTICAL_POWER_DBM_FLOOR
-        merged[f"{col}_out_of_range"] = bad
-        merged.loc[bad, col] = float("nan")
-        out_of_range_mask |= bad
-    merged["power_range_dBm_out_of_range"] = out_of_range_mask
-    merged.loc[out_of_range_mask, "power_range_dBm"] = float("nan")
 
     # chronic_flap_window: NA (not False) where bgp data is missing for
     # this bin — "unknown" is not the same as "confirmed not chronic".
@@ -589,19 +506,21 @@ def summarize(df: pd.DataFrame) -> None:
     n = len(df)
     print(f"\nRows: {n}  Devices: {df[ENTITY_COL].nunique()}")
     print(f"UTC time range: {df['time_utc'].min()} -> {df['time_utc'].max()}")
-    print("\nCoverage by source table (rows present / devices ever reporting):")
-    for key, flag in QUERY_TABLES:
+    print("\nCoverage, simple (row-presence) flags:")
+    for key, flag in SIMPLE_QUERY_TABLES:
         n_rows = int(df[flag].sum())
         n_dev = df.loc[df[flag], ENTITY_COL].nunique()
         print(f"  {flag:32s} {n_rows:7d} rows  {n_dev:5d} devices  ({key})")
+    print("\nCoverage, guard-field-derived flags:")
+    for key, pairs in GUARD_FIELD_QUERY_TABLES.items():
+        for flag, guard_col in pairs:
+            n_rows = int(df[flag].sum())
+            n_dev = df.loc[df[flag], ENTITY_COL].nunique()
+            print(f"  {flag:36s} {n_rows:7d} rows  {n_dev:5d} devices  (guard: {guard_col}, {key})")
     print(f"\nflat_cpu_device rows: {df['flat_cpu_device'].sum()} "
           f"({df.loc[df['flat_cpu_device'], ENTITY_COL].nunique()} devices)")
     for metric in STUCK_VALUE_METRICS:
         flag = f"{metric}_stuck_reading"
-        print(f"{flag} rows nulled: {df[flag].sum()} "
-              f"({df.loc[df[flag], ENTITY_COL].nunique()} devices)")
-    for col in OPTICAL_POWER_WORST_COLS + ["power_range_dBm"]:
-        flag = f"{col}_out_of_range"
         print(f"{flag} rows nulled: {df[flag].sum()} "
               f"({df.loc[df[flag], ENTITY_COL].nunique()} devices)")
     print(f"chronic_flap_window: True={(df['chronic_flap_window'] == True).sum()}  "  # noqa: E712

@@ -19,8 +19,13 @@ data_pipeline/
 ├── raw/                                  raw exports, dropped in as-is
 │   ├── dql/                              Dynatrace Grail (DQL) pulls
 │   │   ├── dql_device_metadata.csv
-│   │   └── parquet/dql_15query_*/        one folder per monthly pull,
-│   │                                     15 query result files each
+│   │   ├── queries/                      the DQL query text that produced
+│   │   │                                 the parquet pulls, kept for reference
+│   │   └── parquet/dql_16query_parquet_*/  one folder per monthly pull,
+│   │                                     16 query result files each (a
+│   │                                     17th, query_6_device_reference, is
+│   │                                     a static one-time pull, not part
+│   │                                     of the time-chunked series)
 │   ├── logs/                             Splunk exports
 │   │   ├── splunk_logs_utc_*.csv
 │   │   ├── network_device_metadata.csv
@@ -35,6 +40,7 @@ data_pipeline/
 │   ├── cleaned_device_level_data.parquet
 │   ├── cleaned_log_data.parquet
 │   ├── log_features_wide.parquet / log_device_coverage.csv / log_device_platform.csv
+│   ├── snow_with_haiku.csv               stable incremental output (preferred)
 │   ├── {stem}_with_haiku.csv / {stem}_haiku_batch_results.json / {stem}_last_batch_id.txt
 │   ├── dynatrace_snow_combined.parquet
 │   ├── dynatrace_snow_splunk_combined.parquet
@@ -43,14 +49,22 @@ data_pipeline/
 │
 ├── docs/                                  documentation + curated reference
 │   ├── README.md                         this file
+│   ├── derived_feature_metrics.md         every Stage 6 derived feature: formula,
+│   │                                     windows, and which raw metric gets which
+│   │                                     treatment
+│   ├── raw_schema_mapping.md              Dynatrace raw-column reference: every
+│   │                                     column, what query it comes from, and
+│   │                                     which Stage 6 treatment group it's in
 │   ├── log_message_text_to_feature_reference.csv  Stage 2/6 dependency, see below
 │   ├── spl_to_get_log_data.txt            SPL used to produce raw/logs/splunk_logs_utc_*.csv
-│   └── data_pipeline_overview.pptx
+│   ├── data_pipeline_overview.pptx
+│   └── snow_bgp_breakdown.pptx            SNOW ticket classification breakdown
 │
 ├── build_and_clean_dynatrace_device_data.py
 ├── clean_log_data.py
 ├── build_log_features.py
 ├── classify_snow_with_haiku_batch.py
+├── classify_snow_with_haiku_incremental.py
 ├── combine_dynatrace_snow.py
 ├── combine_with_splunk.py
 ├── build_secondary_features.py
@@ -68,20 +82,29 @@ Six stages, run in order. Each reads the previous stage's output and writes
 its own into `processed/`.
 
 ### Stage 1 — Dynatrace: `build_and_clean_dynatrace_device_data.py`
-Loads all 14 logical DQL query tables (one is physically two files —
-`query_2a_i_traffic` + `query_2a_ii_errors_discards` — merged here) across
-every monthly pull folder under `raw/dql/parquet/`, resolves each device's
-identity against `dql_device_metadata.csv`, and applies two data-quality
-fixes: nulls stuck/frozen sensor readings (CPU, optical power, module/chassis
-temp — the same value repeating for an implausibly long run) and floors
-physically-impossible optical power readings. Also computes three
-permanent per-row quality flags (`flat_cpu_device`, `chronic_flap_window`,
-`restart_co_occurring_flap`) — these stay in the output as ordinary feature
-columns; nothing in this pipeline uses them to drop rows.
+Loads all 16 logical DQL query tables across every monthly pull folder
+under `raw/dql/parquet/dql_16query_parquet_*/`, resolves each device's
+identity against `dql_device_metadata.csv`, and applies one data-quality
+fix: nulls stuck/frozen sensor readings (CPU bias current, optical power,
+module/chassis temp — the same value repeating for an implausibly long
+run). Also computes three permanent per-row quality flags
+(`flat_cpu_device`, `chronic_flap_window`, `restart_co_occurring_flap`) —
+these stay in the output as ordinary feature columns; nothing in this
+pipeline uses them to drop rows.
+
+Interface errors, discards, and traffic are pulled and kept separate by
+direction (in vs. out) — never summed — since the two directions can point
+to different kinds of problems (receive-path vs. transmit-path). Most
+`has_X_data` coverage flags are simple row-presence; 9 of them (for the
+direction-split interface queries, interface operational status, and
+optical power/volatility) are instead derived from a guard COUNT field
+being `> 0`, since a row can exist with that query's guard field at 0
+(ran, but nothing reported) — row presence alone can't tell that apart
+from a genuine reading.
 
 **Output:** `processed/cleaned_device_level_data.parquet` — one row per
-device per 4h bucket, ~90 Dynatrace-side columns, 14 `has_X_data` coverage
-flags (one per source query category).
+device per 4h bucket, with 20 `has_X_data` coverage flags (one or more per
+source query category).
 
 ### Stage 2 — Splunk: `clean_log_data.py` → `build_log_features.py`
 `clean_log_data.py` parses raw Splunk exports (`raw/logs/splunk_logs_utc_*.csv`)
@@ -101,7 +124,7 @@ anything).
 **Output:** `processed/log_features_wide.parquet`,
 `processed/log_device_coverage.csv`, `processed/log_device_platform.csv`.
 
-### Stage 3 — SNOW: `classify_snow_with_haiku_batch.py`
+### Stage 3 — SNOW: `classify_snow_with_haiku_batch.py` / `classify_snow_with_haiku_incremental.py`
 Classifies every BGP ticket in the most recently modified
 `raw/snow/snow_bgp_pst_*.csv` using one Claude Haiku call per ticket (via
 the Message Batches API), returning four always-present fields —
@@ -112,17 +135,35 @@ equipment"). Also converts the raw `opened_at` timestamp (local
 Pacific time, no embedded UTC offset) to `opened_at_utc`, so it can be
 joined against Dynatrace/Splunk data by time.
 
-Three subcommands, each independent so a long-running batch survives the
-script exiting in between: `submit` (build + submit the batch), `status`
-(poll, non-blocking), `collect` (once finished, write the enriched CSV +
-a raw JSON dump). **Costs real API spend — always ask before running
-`submit`.**
+Two scripts share this job. `classify_snow_with_haiku_batch.py` does a
+from-scratch rebuild of every ticket in the input file — use it for the
+first run, or after a prompt/schema change invalidates every prior
+classification. `classify_snow_with_haiku_incremental.py` is the normal
+ongoing workflow: it classifies only tickets that are new or whose
+`sys_updated_on` has changed since the last run, then merges the results
+into one stable, ever-growing `processed/snow_with_haiku.csv` — updating
+reclassified rows, adding new ones, leaving everything else untouched.
 
-**Output:** `processed/{input_stem}_with_haiku.csv` — the original ticket
-columns plus `haiku_root_cause`, `haiku_predictability`, `haiku_mechanism`,
+Both expose the same three independent subcommands, so a long-running
+batch survives the script exiting in between: `submit` (build + submit
+the batch), `status` (poll, non-blocking), `collect` (once finished,
+write the enriched CSV + a raw JSON dump). **Costs real API spend —
+always ask before running `submit`.**
+
+**Output:** `classify_snow_with_haiku_batch.py` writes
+`processed/{input_stem}_with_haiku.csv` — the original ticket columns plus
+`haiku_root_cause`, `haiku_predictability`, `haiku_mechanism`,
 `haiku_evidence`, `haiku_subcategory`, `opened_at_utc`.
+`classify_snow_with_haiku_incremental.py` writes the same columns to the
+stable `processed/snow_with_haiku.csv`.
 
 ### Stage 4 — Combine Dynatrace + SNOW: `combine_dynatrace_snow.py`
+Reads whichever Stage 3 script produced output: prefers the stable
+`processed/snow_with_haiku.csv` (`classify_snow_with_haiku_incremental.py`),
+falling back to the most recently modified
+`processed/snow_bgp_pst_*_with_haiku.csv`
+(`classify_snow_with_haiku_batch.py`) if the stable file doesn't exist yet.
+
 Left-joins the SNOW ticket table onto the Dynatrace device-bucket grid by
 device (`normalize_device(cmdb_ci)` matched against `device_name_resolved`)
 and 4h bucket (`opened_at_utc` floored to the bucket grid). Adds four
@@ -172,28 +213,51 @@ unlike the SNOW columns, which stay plain strings (see Section 4).
 The single place every lag/trend/z-score/volatility feature in this
 project gets computed, applied uniformly over the fully combined table —
 Dynatrace, SNOW, and Splunk-derived columns all go through the same
-rolling-window machinery rather than each source computing its own. Three
-treatments, assigned per metric group:
+rolling-window machinery rather than each source computing its own.
 
-1. **Full treatment** (trend `_delta_24h`, self-baseline z-score
-   `_zscore_vs_own_history`, rolling volatility `_std_prior_24h`/`_7d`) —
-   every Dynatrace raw level/spread metric (CPU, traffic, interface
-   errors/discards, optical power, bias current, module/chassis
-   temperature, BGP peer counts, etc.), plus `snow_ticket_count`.
-2. **Prior-lag only** (`_prior_24h`/`_7d` SUM, or AVG for a ratio) — the 59
-   Splunk log-derived base columns, `device_flap_count`,
-   `num_peers_flapped`, `flap_concentration`, the 10 hardware abnormal
-   flags, and their `any_hardware_abnormal` rollup. These are either
-   already-rare binary flags (trend/z-score of a flag is a weak
-   construction) or persistence-style counts where "how much has this
-   fired recently" is the useful secondary signal, not a level or
-   volatility reading.
-3. **Everything else established in this project**: per-source coverage
-   features (missing-bins count, lifetime-observed-bins count,
-   hours-since-last-real-reading — one triplet per `has_X_data` source),
-   post-reboot risk window (`recently_rebooted_24h`/`_48h`), interface
-   churn imbalance (down − up, at each lag horizon), and traffic-normalized
-   error/discard rate (+ `_prior_7d_avg`).
+Every Dynatrace raw level/spread metric is sorted into one of three
+groups by data shape, each with its own treatment — see
+`docs/derived_feature_metrics.md` for the full per-metric reference and
+exact formulas:
+
+1. **Group A** — continuous metrics that are severely outlier-contaminated
+   by a rare within-device glitch reading (traffic bps, per-interface
+   worst bps/utilization, optical power volatility): a closed-form OLS
+   trend (`_slope_prior_48h`), a self-baseline MODIFIED z-score
+   (`_mad_zscore_vs_own_history` — median/MAD, not mean/std, computed
+   separately for weekday vs. weekend over a rolling 14-day window), and
+   MAD-based volatility (`_mad_prior_24h`/`_7d`).
+2. **Group B** — zero-inflated counts and per-bucket worst/spread
+   snapshots (interface errors/discards, sensor-abnormal counts,
+   counter-garbage guards, `snow_ticket_count`, etc.): no trend/z-score/
+   volatility at all — split by shape instead into genuine counts
+   (`_prior_24h`/`_7d` SUM lag) and per-bucket worst/min/max/spread
+   snapshots (`_max_prior_24h`/`_7d` rolling-MAX lag); a couple of columns
+   that are exactly redundant with two already-covered columns get
+   neither.
+3. **Group C** — everything else (CPU, memory, temperature, bias current,
+   BGP peer counts, coverage counts, etc.): no evidence of Group A's
+   outlier problem, kept on the original self-baseline z-score
+   (`_zscore_vs_own_history`) and plain rolling volatility
+   (`_std_prior_24h`/`_7d`), over the same rolling 14-day baseline window
+   as Group A.
+
+Plus, unaffected by the Group A/B/C split: **prior-lag only**
+(`_prior_24h`/`_7d` SUM, or AVG for a ratio) for the 59 Splunk log-derived
+base columns, `device_flap_count`, `valid_flap_count`, `num_peers_
+flapped`, `peer_down_sample_count`, `flap_concentration`, the 11 hardware
+abnormal flags and their `any_hardware_abnormal` rollup, `restart_flag`,
+and the 4 `_stuck_reading` diagnostic flags; **per-source coverage
+features** (missing-bins count, lifetime-observed-bins count, hours-
+since-last-real-reading — one triplet per `has_X_data` source);
+**post-reboot risk window** (`recently_rebooted_24h`/`_48h`); **interface
+churn imbalance and total** (down − up, and down + up, at each lag
+horizon — kept as a pair since imbalance alone can't tell "nothing
+happened" apart from "a lot of symmetric churn"); and **traffic-
+normalized error/discard rate**, kept direction-matched
+(`error_rate_in`/`_out`, `discard_rate_in`/`_out`, + `_prior_7d_avg`) for
+the same reason interface errors/discards are never summed across
+direction.
 
 **Output:** `processed/bgp_combined_data_table.parquet` — the pipeline's
 final deliverable.
@@ -206,22 +270,27 @@ final deliverable.
 python3 build_and_clean_dynatrace_device_data.py
 python3 clean_log_data.py
 python3 build_log_features.py
-ANTHROPIC_API_KEY=sk-ant-... python3 classify_snow_with_haiku_batch.py submit
-ANTHROPIC_API_KEY=sk-ant-... python3 classify_snow_with_haiku_batch.py status --batch-id msgbatch_...
-ANTHROPIC_API_KEY=sk-ant-... python3 classify_snow_with_haiku_batch.py collect --batch-id msgbatch_...
+ANTHROPIC_API_KEY=sk-ant-... python3 classify_snow_with_haiku_incremental.py submit
+ANTHROPIC_API_KEY=sk-ant-... python3 classify_snow_with_haiku_incremental.py status --batch-id msgbatch_...
+ANTHROPIC_API_KEY=sk-ant-... python3 classify_snow_with_haiku_incremental.py collect --batch-id msgbatch_...
 python3 combine_dynatrace_snow.py
 python3 combine_with_splunk.py
 python3 build_secondary_features.py
 ```
+
+Use `classify_snow_with_haiku_incremental.py` for the normal ongoing
+workflow (shown above) — it only (re)classifies tickets that are new or
+changed. Use `classify_snow_with_haiku_batch.py` instead for a genuine
+from-scratch rebuild (first run ever, or after a prompt/schema change
+invalidates every prior classification); same three subcommands.
 
 Stage 1 and Stage 2 (clean + features) are independent of each other and
 of Stage 3 — all three can run in parallel. Stage 4 needs Stage 1 + Stage
 3's output; Stage 5 needs Stage 4 + Stage 2; Stage 6 needs Stage 5. The
 SNOW stage is the only one that costs real money (Claude API spend) and
 needs `ANTHROPIC_API_KEY` set — never run `submit` without confirming
-first. If `classify_snow_with_haiku_batch.py` hasn't been run at all,
-`combine_dynatrace_snow.py` still works — it prints a note and every row
-gets `"No Ticket"` / `0`.
+first. If neither SNOW script has been run at all, `combine_dynatrace_snow.py`
+still works — it prints a note and every row gets `"No Ticket"` / `0`.
 
 Run the relevant QA script after any new raw pull lands — see Section 5.
 
@@ -235,9 +304,21 @@ Run the relevant QA script after any new raw pull lands — see Section 5.
   plain strings, not one-hot or binary.**
 - **Platform/tier/router_type/network_type, by contrast, ARE one-hot
   encoded**, with top-10-by-device-count + "Others" binning for platform.
-- **`device_flap_count`, `num_peers_flapped`, `flap_concentration` are
-  ordinary feature columns**, with `prior_24h`/`_7d` lag, no other
-  exclusion applied.
+- **`device_flap_count`, `valid_flap_count`, `num_peers_flapped`,
+  `peer_down_sample_count`, `flap_concentration` are ordinary feature
+  columns**, with `prior_24h`/`_7d` lag, no other exclusion applied.
+- **Interface errors, discards, traffic, and their derived rates are
+  never summed across direction.** In (receive-path) and out (transmit-
+  path) can mean different problems, so every related column — raw
+  counts, `error_rate`/`discard_rate`, interface churn — stays split
+  in/out rather than combined. Checking both directions separately
+  during Stage 6's classification caught a real case where they don't
+  even belong in the same treatment group (`worst_interface_util_in_*`
+  is clean; the out equivalent has severe per-device outlier skew).
+- **A metric's treatment is decided by its data shape, not its name.**
+  Stage 6's Group A/B/C split exists because "every Dynatrace metric"
+  isn't one shape of data — see `docs/derived_feature_metrics.md` for
+  which group each metric is in and why.
 - **NaN means "unknown," not "confirmed zero."** A device with no Splunk
   log coverage at all gets `NaN` on every log-derived column, not `0` —
   `0` is reserved for confirmed-present-but-zero-activity. Same discipline

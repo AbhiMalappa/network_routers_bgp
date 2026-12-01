@@ -12,50 +12,79 @@ deferred to a separate, model-specific step -- which model (XGBoost,
 survival, LSTM, ...) decides what the target even looks like, and this
 pipeline's job ends at "every raw and derived feature a model could want."
 
-2026-11-13 rewrite: LEVEL_METRICS/SPREAD_STAT_METRICS (the 55 Dynatrace raw
-metrics) no longer get one uniform treatment -- an audit found they're not
-one shape of data (see docs/derived_feature_metrics.md for the full
-reference, TODO_secondary_features.md for the findings/decisions this
-rewrite implements):
+2026-12-01 rewrite for the re-pulled 16-query Dynatrace schema (see
+build_and_clean_dynatrace_device_data.py's docstring for what changed
+upstream, docs/raw_schema_mapping.md for the full column-by-column mapping
+and MASTER CHECKLIST this rewrite implements -- every addition below was
+checked against real Oct-pull data (zero-inflation %, mean/median ratio,
+and/or per-device skew), not inferred from a column's name or from the old
+schema's classification of a similarly-named field). In short:
 
-  Group A (10 cols, continuous but severely outlier-contaminated by a rare
-  within-device glitch reading -- traffic bps/min/max/std/range): trend via
-  closed-form OLS slope (_slope_prior_48h), self-baseline MODIFIED z-score
+  - query_2a (old combined in+out interface errors/discards) is retired,
+    replaced by direction-split query_2a_ii_in/out -- in and out errors/
+    discards are never summed (same reasoning already applied to
+    interface_churn_imbalance/_total: in vs. out can mean different
+    problems). Every GROUP_B_COUNT_METRICS/GROUP_B_WORST_METRICS entry
+    that used to be a single undifferentiated name is now an _in/_out
+    pair, checked SEPARATELY (not assumed symmetric) -- this caught a
+    real case where the two directions do NOT behave the same way:
+    worst_interface_util_in_avg/peak_pct is clean (Group C) but the OUT
+    equivalent has severe per-device skew (Group A), the opposite of what
+    assuming direction-symmetry would have produced.
+  - New query_1b (CPU/memory within-bin duration) and several new per-
+    query fields (within-bin burst shape, per-GB rates, counter-garbage
+    guards, dark-port counts) are classified into the same Group A/B/C
+    framework established in the 2026-11-13 rework (see below).
+  - power_volatility_std/range are RECLASSIFIED from Group C to Group A --
+    checked per-device skew on the new pull and found meaningfully
+    skewed (worst ratio 34.6x), unlike every other rescaled hardware
+    metric in the same check, which all came back clean.
+  - Several coverage-count fields (interfaces_with_data, interfaces_with_
+    {errors,discards,traffic}_{in,out}_data, optics_sensors_with_data,
+    optic_sensors_with_data) now get FULL Group C treatment in addition
+    to feeding their has_X_data boolean in Stage 1 -- both uses are
+    correct simultaneously, following the precedent already set by
+    cpu_samples/memory_samples/peer_count/peers_with_data.
+  - error_rate/discard_rate (previously a single combined-direction
+    ratio) are now split into _in/_out pairs too, for the same reason as
+    everything else in this list -- the old formula referenced
+    total_interface_errors/total_interface_discards, columns that no
+    longer exist under those names.
+
+Original (2026-11-13) design, unchanged in spirit -- LEVEL_METRICS/
+SPREAD_STAT_METRICS (every Dynatrace raw metric considered for trend/
+z-score/volatility treatment) are not one shape of data, so they don't
+get one uniform treatment:
+
+  Group A (continuous but severely outlier-contaminated by a rare
+  within-device glitch reading): trend via closed-form OLS slope
+  (_slope_prior_48h), self-baseline MODIFIED z-score
   (_mad_zscore_vs_own_history -- median/MAD, not mean/std, computed
-  separately for weekday vs. weekend buckets over a rolling 14-day window),
-  and MAD-based volatility (_mad_prior_24h/_7d, replacing plain std for the
-  same reason).
+  separately for weekday vs. weekend buckets over a rolling 14-day
+  window), and MAD-based volatility (_mad_prior_24h/_7d).
 
-  Group B (12 cols, zero-inflated counts/snapshots -- interface errors/
-  discards, snow_ticket_count): NO trend/z-score/volatility at all (a mean/
-  std or even median/MAD statistic collapses when most values are 0). Split
-  by shape instead -- 6 genuine counts get SUM lag (how much accumulated),
-  5 per-bucket worst/min/max/spread snapshots get rolling-MAX lag (worst
-  seen recently, not a meaningless sum-of-maxima), and discards_range gets
-  neither (it's exactly discards_max_in_bin - discards_min_in_bin, already
-  covered by those two).
+  Group B (zero-inflated counts/snapshots): NO trend/z-score/volatility
+  at all. Split by shape -- genuine counts get SUM lag, per-bucket
+  worst/min/max/spread snapshots get rolling-MAX lag (_max_prior_24h/
+  _7d), and anything exactly redundant with two already-covered columns
+  (discards_in/out_range = max_in_bin - min_in_bin) gets neither.
 
-  Group C (33 cols, everything else -- CPU, memory, temp, power, bias
-  current, peer_count, worst_established_time, etc.): no evidence of
-  Group A's outlier problem, kept on the original mean/std z-score
-  (_zscore_vs_own_history) and plain std volatility (_std_prior_24h/_7d) --
-  only the baseline window itself changes, from expanding to a rolling
-  14-day window (same reasoning as Group A: an expanding baseline never
-  forgets and can't adapt to a legitimate regime change).
+  Group C (everything else): no evidence of Group A's outlier problem,
+  kept on the original mean/std z-score (_zscore_vs_own_history) and
+  plain std volatility (_std_prior_24h/_7d) -- only the baseline window
+  changed, from expanding to a rolling 14-day window.
 
-Plus several previously-missing or misnamed features, closed out in the
-same audit: valid_flap_count and any_peer_down_samples (renamed
-peer_down_sample_count) had NO lag at all despite their siblings
-(device_flap_count, num_peers_flapped) already having one; recently_
-rebooted_24h/_48h and restart_flag had no lag either; the 4 _stuck_reading
-diagnostic flags had no lag; interface_churn_imbalance (down - up) can't
-distinguish "nothing happened" from "a lot of symmetric churn", so it now
-has a interface_churn_total (down + up) companion.
+Plus several previously-missing or misnamed features closed out in the
+same 2026-11-13 audit: valid_flap_count, peer_down_sample_count (renamed
+from any_peer_down_samples), recently_rebooted_24h/_48h, restart_flag,
+and the 4 _stuck_reading diagnostic flags all got the SUM lag their
+siblings already had; interface_churn_total (down + up) was added
+alongside interface_churn_imbalance (down - up), which alone can't
+distinguish "nothing happened" from "a lot of symmetric churn".
 
-The 59 Splunk log-derived base columns, the 10 hardware-abnormal flags (+
-any_hardware_abnormal rollup), the has_X_data coverage features, and
-error_rate/discard_rate's _prior_7d_avg were all audited too and found to
-already have the right treatment -- unchanged here.
+The 59 Splunk log-derived base columns, the hardware-abnormal flags (+
+any_hardware_abnormal rollup), and the has_X_data coverage features are
+unaffected by the re-pull and unchanged here.
 
 Input: data/processed/dynatrace_snow_splunk_combined.parquet,
        docs/log_message_text_to_feature_reference.csv (for the list of 59
@@ -102,30 +131,77 @@ ZSCORE_EPSILON = 1e-9
 MAD_SCALE = 1.4826
 
 # Every Dynatrace raw metric considered for trend/z-score/volatility
-# treatment -- 55 total. Split into Group A/B/C below; this pair of lists
-# is kept as the full reference set, not a treatment group on its own.
+# treatment. Split into Group A/B/C below; this pair of lists is kept as
+# the full reference set, not a treatment group on its own. Organized by
+# originating query, matching docs/raw_schema_mapping.md, for traceability
+# back to the evidence that classified each one.
 LEVEL_METRICS = [
+    # query_1_device_health (unchanged)
     "max_cpu_usage", "avg_cpu_usage", "memory_utilization_avg",
-    "ifcsTrafficIn_bps", "ifcsTrafficOut_bps", "total_interface_errors", "total_interface_discards",
-    "worst_interface_errors", "num_interfaces_with_errors",
-    "worst_interface_discards", "num_interfaces_with_discards",
-    "interfaces_with_errors_data", "interfaces_with_discards_data",
+    # query_1b_cpu_memory_duration (new, 2026-12-01)
+    "cpu_samples", "memory_samples", "cpu_high_samples", "cpu_very_high_samples",
+    "memory_util_max_in_bin",
+    # query_2a_ii_in/out_errors_discards_traffic (replaces the old combined
+    # query_2a; every one of these used to be a single undifferentiated
+    # name -- see docs/raw_schema_mapping.md for the old->new mapping)
+    "interfaces_with_errors_in_data", "interfaces_with_discards_in_data", "interfaces_with_traffic_in_data",
+    "interfaces_with_errors_out_data", "interfaces_with_discards_out_data", "interfaces_with_traffic_out_data",
+    "interfaces_with_invalid_slots_in", "interfaces_with_invalid_slots_out",
+    "worst_interface_errors_in", "worst_interface_errors_out",
+    "num_interfaces_with_errors_in", "num_interfaces_with_errors_out",
+    "total_interface_errors_in", "total_interface_errors_out",
+    "worst_interface_errors_in_max_15m", "worst_interface_errors_out_max_15m",
+    "max_interface_errors_in_nonzero_samples", "max_interface_errors_out_nonzero_samples",
+    "worst_interface_errors_in_per_gb", "worst_interface_errors_out_per_gb",
+    "worst_interface_discards_in", "worst_interface_discards_out",
+    "num_interfaces_with_discards_in", "num_interfaces_with_discards_out",
+    "total_interface_discards_in", "total_interface_discards_out",
+    "worst_interface_discards_in_max_15m", "worst_interface_discards_out_max_15m",
+    "max_interface_discards_in_nonzero_samples", "max_interface_discards_out_nonzero_samples",
+    "worst_interface_discards_in_per_gb", "worst_interface_discards_out_per_gb",
+    "worst_interface_bps_in_avg", "worst_interface_bps_in_max",
+    "worst_interface_bps_out_avg", "worst_interface_bps_out_max",
+    "worst_interface_util_in_avg_pct", "worst_interface_util_in_peak_pct",
+    "worst_interface_util_out_avg_pct", "worst_interface_util_out_peak_pct",
+    # query_2b_interface_oper_status
     "interfaces_with_data", "abnormal_interface_count",
+    "worst_interface_down_samples", "interfaces_changed_state",
+    # query_2c_traffic_discards_volatility (traffic_* unchanged; discards_*
+    # split in/out, replacing the old undifferentiated discards_min_in_bin/
+    # max_in_bin/samples)
+    "ifcsTrafficIn_bps", "ifcsTrafficOut_bps",
     "traffic_in_min_in_bin", "traffic_in_max_in_bin", "traffic_in_samples",
     "traffic_out_min_in_bin", "traffic_out_max_in_bin", "traffic_out_samples",
-    "discards_min_in_bin", "discards_max_in_bin", "discards_samples",
-    "peer_count", "peers_with_data", "worst_established_time",
+    "discards_in_min_in_bin", "discards_in_max_in_bin", "discards_in_samples",
+    "discards_out_min_in_bin", "discards_out_max_in_bin", "discards_out_samples",
+    "traffic_in_invalid_slots", "traffic_out_invalid_slots",
+    # query_3_bgp_flap_target (unchanged except worst_peer_flap_count, new)
+    "peer_count", "peers_with_data", "worst_established_time", "worst_peer_flap_count",
+    # query_4a_i_optical_power (power_* unchanged; sensor/dark-port counts new)
     "power_worst_dBm", "power_best_dBm", "power_avg_dBm", "tx_power_worst_dBm", "rx_power_worst_dBm",
+    "optics_sensors_with_data", "optics_abnormal_sensors", "rx_dark_sensors", "tx_dark_sensors",
+    # query_4a_ii_vol_optical_power_volatility (coverage count new)
+    "optic_sensors_with_data",
+    # query_4b_optical_bias_current (unchanged names, rescaled values)
     "bias_current_worst_mA", "bias_current_min_mA", "bias_current_avg_mA",
+    # query_4c_optical_module_temp (unchanged names, rescaled values)
     "module_temp_worst_C", "module_temp_min_C", "module_temp_avg_C",
     "chassis_temp_worst_C", "chassis_temp_min_C", "chassis_temp_avg_C",
+    # query_5a_ii_temperature (unchanged)
     "temp_value",
+    # SNOW (unchanged)
     "snow_ticket_count",
 ]
 SPREAD_STAT_METRICS = [
-    "traffic_in_std", "traffic_out_std", "discards_std",
-    "traffic_in_range", "traffic_out_range", "discards_range",
+    # query_2c_traffic_discards_volatility (traffic_* unchanged; discards_*
+    # split in/out, replacing the old undifferentiated discards_std/range)
+    "traffic_in_std", "traffic_out_std",
+    "discards_in_std", "discards_out_std",
+    "traffic_in_range", "traffic_out_range",
+    "discards_in_range", "discards_out_range",
+    # query_4a_i/4a_ii optical power (unchanged names)
     "power_range_dBm", "power_volatility_std", "power_volatility_range",
+    # query_4b/4c (unchanged names, rescaled values)
     "bias_current_range_mA", "module_temp_range_C", "chassis_temp_range_C",
 ]
 
@@ -137,20 +213,50 @@ GROUP_A_METRICS = [
     "traffic_out_min_in_bin", "traffic_out_max_in_bin",
     "traffic_in_std", "traffic_out_std",
     "traffic_in_range", "traffic_out_range",
+    # 2026-12-01 additions -- all checked via per-device skew on the Oct
+    # pull, not inferred from a sibling field. See docs/raw_schema_
+    # mapping.md's MASTER CHECKLIST for the numbers.
+    "worst_interface_bps_in_avg", "worst_interface_bps_in_max",
+    "worst_interface_bps_out_avg", "worst_interface_bps_out_max",
+    "worst_interface_util_out_avg_pct", "worst_interface_util_out_peak_pct",
+    "power_volatility_std", "power_volatility_range",
 ]
 # Group B: zero-inflated -- no trend/z-score/volatility at all. Split by
 # shape: genuine counts get SUM lag, per-bucket worst/spread snapshots get
-# rolling-MAX lag, discards_range gets neither (see add_group_b_lags()).
+# rolling-MAX lag, discards_in/out_range get neither (see add_group_b_lags()).
 GROUP_B_COUNT_METRICS = [
-    "total_interface_errors", "total_interface_discards",
-    "num_interfaces_with_errors", "num_interfaces_with_discards",
+    "total_interface_errors_in", "total_interface_errors_out",
+    "total_interface_discards_in", "total_interface_discards_out",
+    "num_interfaces_with_errors_in", "num_interfaces_with_errors_out",
+    "num_interfaces_with_discards_in", "num_interfaces_with_discards_out",
     "abnormal_interface_count", "snow_ticket_count",
+    # 2026-12-01 additions
+    "cpu_high_samples", "cpu_very_high_samples",
+    "interfaces_with_invalid_slots_in", "interfaces_with_invalid_slots_out",
+    "interfaces_changed_state",
+    "optics_abnormal_sensors", "rx_dark_sensors", "tx_dark_sensors",
+    "traffic_in_invalid_slots", "traffic_out_invalid_slots",
 ]
 GROUP_B_WORST_METRICS = [
-    "worst_interface_errors", "worst_interface_discards",
-    "discards_min_in_bin", "discards_max_in_bin", "discards_std",
+    "worst_interface_errors_in", "worst_interface_errors_out",
+    "worst_interface_discards_in", "worst_interface_discards_out",
+    "discards_in_min_in_bin", "discards_in_max_in_bin",
+    "discards_out_min_in_bin", "discards_out_max_in_bin",
+    "discards_in_std", "discards_out_std",
+    # 2026-12-01 additions
+    "worst_interface_errors_in_max_15m", "worst_interface_errors_out_max_15m",
+    "worst_interface_discards_in_max_15m", "worst_interface_discards_out_max_15m",
+    "worst_interface_errors_in_per_gb", "worst_interface_errors_out_per_gb",
+    "worst_interface_discards_in_per_gb", "worst_interface_discards_out_per_gb",
+    "max_interface_errors_in_nonzero_samples", "max_interface_errors_out_nonzero_samples",
+    "max_interface_discards_in_nonzero_samples", "max_interface_discards_out_nonzero_samples",
+    "worst_interface_down_samples", "worst_peer_flap_count",
 ]
-GROUP_B_METRICS = GROUP_B_COUNT_METRICS + GROUP_B_WORST_METRICS + ["discards_range"]
+# Exactly redundant with two already-covered GROUP_B_WORST_METRICS columns
+# (discards_in/out_range = discards_in/out_max_in_bin - discards_in/out_
+# min_in_bin, 0.0 diff verified) -- no lag treatment of their own.
+GROUP_B_NO_LAG_METRICS = ["discards_in_range", "discards_out_range"]
+GROUP_B_METRICS = GROUP_B_COUNT_METRICS + GROUP_B_WORST_METRICS + GROUP_B_NO_LAG_METRICS
 
 # Group C: everything else -- no evidence of Group A's problem, kept on the
 # original mean/std treatment (only the baseline window changes).
@@ -159,9 +265,27 @@ GROUP_C_METRICS = [
     if m not in GROUP_A_METRICS and m not in GROUP_B_METRICS
 ]
 
+# Validation: catch a column landing in two treatment groups (or being
+# silently dropped from LEVEL_METRICS/SPREAD_STAT_METRICS without a group)
+# at import time, not after a silent miscalculation. Caught a real instance
+# of exactly this during the 2026-12-01 migration (traffic_in/out_invalid_
+# slots was briefly classified two different ways in two different places)
+# -- this assertion is the safeguard that should have caught it immediately
+# instead of needing a manual re-read.
+_all_classified = set(GROUP_A_METRICS) | set(GROUP_B_METRICS) | set(GROUP_C_METRICS)
+_all_reference = set(LEVEL_METRICS + SPREAD_STAT_METRICS)
+assert len(GROUP_A_METRICS) + len(GROUP_B_METRICS) + len(set(GROUP_C_METRICS)) == len(_all_classified), (
+    "A column appears in more than one of GROUP_A_METRICS/GROUP_B_METRICS/GROUP_C_METRICS -- "
+    "every metric must have exactly one treatment."
+)
+assert _all_classified == _all_reference, (
+    f"LEVEL_METRICS + SPREAD_STAT_METRICS must equal the union of GROUP_A/B/C_METRICS exactly. "
+    f"In reference but not classified: {_all_reference - _all_classified}. "
+    f"Classified but not in reference: {_all_classified - _all_reference}."
+)
+
 # TREND_METRICS: everyone except Group B (a slope on mostly-zero data with
-# an explosive rare tail is as degenerate as mean/std z-scoring it -- see
-# TODO_secondary_features.md #0).
+# an explosive rare tail is as degenerate as mean/std z-scoring it).
 TREND_METRICS = GROUP_A_METRICS + GROUP_C_METRICS
 
 # Binary flags + persistence-adjacent counts: prior_24h/_7d SUM lag only.
@@ -169,6 +293,9 @@ ABNORMAL_FLAG_COLS = [
     "any_interface_abnormal", "bias_abnormal_any", "temp_abnormal_any",
     "chassis_temp_abnormal_any", "fan_notPresent_any", "fan_abnormal_any",
     "fan_tray_abnormal", "fru_power_abnormal_any", "ps_notPresent_any", "ps_abnormal_any",
+    # 2026-12-01 addition (query_4a_i) -- same role as the other *_abnormal_
+    # any flags: max() of a 0/1 sensor-status flag, device-level.
+    "optics_abnormal_any",
 ]
 HARDWARE_FAULT_FLAG_COLS = [c for c in ABNORMAL_FLAG_COLS if c != "any_interface_abnormal"]
 
@@ -189,10 +316,13 @@ def load_log_cols() -> list:
 
 
 def add_coverage_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Per has_X_data source (14 of them): missing-bins count in the
-    trailing 24h/7d window, running lifetime-observed-bins count, and
-    hours-since-last-real-reading staleness. All strictly backward-looking
-    (shift(1) before any accumulation)."""
+    """Per has_X_data source: missing-bins count in the trailing 24h/7d
+    window, running lifetime-observed-bins count, and hours-since-last-
+    real-reading staleness. All strictly backward-looking (shift(1) before
+    any accumulation). Auto-discovers every has_*_data column by name
+    pattern -- unaffected by the 2026-12-01 schema migration, since Stage 1
+    still produces columns matching that exact pattern (13 simple +
+    9 guard-field-derived = 22 total now, up from 14)."""
     has_cols = [c for c in df.columns if c.startswith("has_") and c.endswith("_data")]
     g_cov = df.groupby(ENTITY_COL)
     coverage_cols = {}
@@ -224,10 +354,10 @@ def add_persistence_lags(df: pd.DataFrame) -> pd.DataFrame:
     ratio -> AVG lag). See module docstring for why these stay ordinary
     features here with no target-based exclusion.
 
-    valid_flap_count and peer_down_sample_count (renamed from
-    any_peer_down_samples in main()) previously had NO lag at all despite
-    being the same shape of data as their already-lagged siblings -- see
-    TODO_secondary_features.md #9/#10."""
+    device_flap_count's flap-counting SEMANTICS changed upstream (90s
+    threshold, was 300s; an established-check bug fixed) -- same column
+    name, different definition, but the same SUM-lag treatment still
+    applies (it's still a count)."""
     g = df.groupby(ENTITY_COL)
     for metric, out_stem in [
         ("device_flap_count", "flap_count"),
@@ -261,10 +391,10 @@ def add_log_lags(df: pd.DataFrame, log_cols: list) -> pd.DataFrame:
 
 
 def add_hardware_abnormal_lags(df: pd.DataFrame) -> pd.DataFrame:
-    """any_hardware_abnormal rollup (max(skipna=True) across the 9 real
+    """any_hardware_abnormal rollup (max(skipna=True) across the real
     fault categories, excluding any_interface_abnormal -- see
     HARDWARE_FAULT_FLAG_COLS), plus prior_24h/_7d SUM lag for it and every
-    individual abnormal flag."""
+    individual abnormal flag (11 now, including optics_abnormal_any)."""
     df["any_hardware_abnormal"] = df[HARDWARE_FAULT_FLAG_COLS].max(axis=1, skipna=True)
     g = df.groupby(ENTITY_COL)
     hw_lag_cols = {}
@@ -281,9 +411,9 @@ def add_hardware_abnormal_lags(df: pd.DataFrame) -> pd.DataFrame:
 def add_stuck_reading_lags(df: pd.DataFrame) -> pd.DataFrame:
     """SUM lag (prior_24h/_7d) for the 4 metric-level _stuck_reading
     diagnostic flags -- "how often has this sensor been stuck recently".
-    See TODO_secondary_features.md #8. astype(int) first (plain bool dtype,
-    never null) so shift(1)'s introduced NaN upcasts cleanly to float,
-    matching add_coverage_features()'s existing pattern."""
+    astype(int) first (plain bool dtype, never null) so shift(1)'s
+    introduced NaN upcasts cleanly to float, matching add_coverage_
+    features()'s existing pattern."""
     g = df.groupby(ENTITY_COL)
     lag_cols = {}
     for c in STUCK_READING_FLAG_COLS:
@@ -297,19 +427,19 @@ def add_stuck_reading_lags(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def add_group_b_lags(df: pd.DataFrame) -> pd.DataFrame:
-    """Group B's two lag treatments (see module docstring and
-    TODO_secondary_features.md #5):
+    """Group B's two lag treatments:
       - genuine counts -> SUM lag, _prior_24h/_7d, same convention as every
         other count-shaped column in this pipeline.
       - per-bucket worst/min/max/spread snapshots -> rolling MAX lag,
         _max_prior_24h/_7d. Deliberately NOT the plain _prior_24h/_7d name
-        the TODO note used as a placeholder example -- that suffix already
-        means "SUM" everywhere else in this pipeline (device_flap_count,
-        the hardware flags, the 59 log columns, ...), and reusing it here
-        for a MAX would silently make the same suffix mean two different
-        things depending on which column it's attached to. _max_ makes the
-        statistic explicit, same reasoning as the _mad_ prefix elsewhere.
-    discards_range gets neither -- see GROUP_B_METRICS above."""
+        -- that suffix already means "SUM" everywhere else in this
+        pipeline (device_flap_count, the hardware flags, the 59 log
+        columns, ...), and reusing it here for a MAX would silently make
+        the same suffix mean two different things depending on which
+        column it's attached to. _max_ makes the statistic explicit, same
+        reasoning as the _mad_ prefix elsewhere.
+    GROUP_B_NO_LAG_METRICS (discards_in/out_range) get neither -- see their
+    definition above."""
     g = df.groupby(ENTITY_COL)
     lag_cols = {}
     for m in GROUP_B_COUNT_METRICS:
@@ -336,12 +466,11 @@ def add_slope(df: pd.DataFrame) -> pd.DataFrame:
     (n*Sxy - Sx*Sy) / (n*Sxx - Sx^2) -- with every sum a plain rolling sum
     of a row-position index masked to align with valid values, NOT a
     per-window regression call, so this stays fully vectorized. Verified
-    against np.polyfit on real data (max diff 3.3e-14); see
-    TODO_secondary_features.md #0.
+    against np.polyfit on real data (max diff 3.3e-14).
 
     Applies to TREND_METRICS = Group A + Group C only. Group B gets no
-    slope -- checked empirically (see module docstring) that it's exactly
-    as degenerate as mean/std z-scoring mostly-zero data would be."""
+    slope -- checked empirically that it's exactly as degenerate as
+    mean/std z-scoring mostly-zero data would be."""
     idx = df.groupby(ENTITY_COL).cumcount().astype(float)
     g = df.groupby(ENTITY_COL)
     slope_cols = {}
@@ -370,7 +499,7 @@ def add_zscore_group_c(df: pd.DataFrame) -> pd.DataFrame:
     baseline never forgets and can't adapt to a legitimate regime change
     (traffic growth, a capacity upgrade). Same minimum (6 prior values,
     1 day's worth) the old expanding baseline required before producing a
-    value at all. See TODO_secondary_features.md #1/#4."""
+    value at all."""
     g = df.groupby(ENTITY_COL)
     zscore_cols = {}
     for m in GROUP_C_METRICS:
@@ -388,7 +517,7 @@ def add_zscore_group_c(df: pd.DataFrame) -> pd.DataFrame:
 
 def add_std_group_c(df: pd.DataFrame) -> pd.DataFrame:
     """Group C's _std_prior_24h/_7d -- unchanged plain rolling std, same
-    windows as always. See TODO_secondary_features.md #4."""
+    windows as always."""
     g = df.groupby(ENTITY_COL)
     vol_cols = {}
     for m in GROUP_C_METRICS:
@@ -408,15 +537,15 @@ def _stride_rolling_median_mad(values: np.ndarray, window: int, min_periods: int
     rolling-sum shortcut the way there is for the OLS slope. Builds every
     device's full set of overlapping windows at once and runs vectorized
     numpy calls across all of them, instead of one Python-level call per
-    row -- ~16x faster than .rolling().apply(raw=True) in testing (see
-    TODO_secondary_features.md #2), and verified to match a corrected
-    .rolling().apply(np.nanmedian) reference exactly (0.0 max diff).
+    row -- ~16x faster than .rolling().apply(raw=True) in testing, and
+    verified to match a corrected .rolling().apply(np.nanmedian) reference
+    exactly (0.0 max diff).
 
     Correctness note: must use np.nanmedian, not np.median -- np.median on
     any array containing even one NaN returns NaN regardless of how many
     real values are present, which would silently produce NaN wherever
     min_periods should still allow a result (this was an actual bug caught
-    during verification, see TODO #2)."""
+    during verification). Fixed by using np.nanmedian throughout."""
     n = len(values)
     padded = np.concatenate([np.full(window - 1, np.nan), values])
     windows = np.lib.stride_tricks.sliding_window_view(padded, window)
@@ -430,9 +559,9 @@ def _stride_rolling_median_mad(values: np.ndarray, window: int, min_periods: int
 
 def _per_device_median_mad(df: pd.DataFrame, shifted_series: pd.Series, window: int, min_periods: int):
     """Applies _stride_rolling_median_mad() once per device (the Python-
-    level loop this buys back is over ~1,510 devices, not 1.3M rows) on an
-    already shift(1)'d series. Returns (median_series, mad_series) aligned
-    to df.index."""
+    level loop this buys back is over ~1,400-1,510 devices, not 1.3M+
+    rows) on an already shift(1)'d series. Returns (median_series,
+    mad_series) aligned to df.index."""
     med_parts, mad_parts = [], []
     for _, sub in df.groupby(ENTITY_COL, sort=False):
         vals = shifted_series.loc[sub.index].to_numpy()
@@ -445,11 +574,10 @@ def _per_device_median_mad(df: pd.DataFrame, shifted_series: pd.Series, window: 
 def add_mad_zscore_group_a(df: pd.DataFrame) -> pd.DataFrame:
     """Group A's _mad_zscore_vs_own_history -- median/MAD baseline (not
     mean/std: Group A's mean/std is dominated by a small minority of
-    devices with a few extreme within-device glitch readings, see module
-    docstring), computed SEPARATELY for weekday vs. weekend buckets (Group
-    A also has the strongest weekday/weekend gap of any metric checked),
-    over a rolling 14-day window (same window as Group C's z-score, see
-    TODO_secondary_features.md #1/#2).
+    devices with a few extreme within-device glitch readings), computed
+    SEPARATELY for weekday vs. weekend buckets (Group A also has the
+    strongest weekday/weekend gap of any metric checked), over a rolling
+    14-day window (same window as Group C's z-score).
 
     Named differently from Group C's _zscore_vs_own_history on purpose -- a
     median/MAD statistic (the standard term is "modified z-score") is a
@@ -495,7 +623,7 @@ def add_mad_volatility_group_a(df: pd.DataFrame) -> pd.DataFrame:
     z-score baseline above, not this shorter window). Same 1.4826 scaling
     constant as the z-score's internal MAD, so this feature and that
     denominator are the same quantity, not two things that happen to share
-    a name. See TODO_secondary_features.md #2 (RESOLVED)."""
+    a name."""
     g = df.groupby(ENTITY_COL)
     mad_cols = {}
     for m in GROUP_A_METRICS:
@@ -508,11 +636,14 @@ def add_mad_volatility_group_a(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def add_misc_derived_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Post-reboot risk window (+ SUM lag) and restart_flag's own SUM lag
-    (previously missing -- see TODO #6), interface churn imbalance AND
-    total (+ lags -- total is new, see TODO #7; needs the log lag columns
+    """Post-reboot risk window (+ SUM lag) and restart_flag's own SUM lag,
+    interface churn imbalance AND total (+ lags; needs the log lag columns
     already added by add_log_lags, must run after it), and traffic-
-    normalized error/discard rate + their prior_7d avg lag (unchanged)."""
+    normalized error/discard rate (+ prior_7d avg lag) -- split in/out,
+    2026-12-01: the old single combined error_rate/discard_rate referenced
+    total_interface_errors/total_interface_discards, which no longer exist
+    under those names now that errors/discards are never summed across
+    direction (same reasoning as interface_churn_imbalance/_total)."""
     df["recently_rebooted_24h"] = (df["uptime_hrs"] < 24).astype("Int64")
     df["recently_rebooted_48h"] = (df["uptime_hrs"] < 48).astype("Int64")
     df.loc[df["uptime_hrs"].isna(), ["recently_rebooted_24h", "recently_rebooted_48h"]] = pd.NA
@@ -536,18 +667,16 @@ def add_misc_derived_features(df: pd.DataFrame) -> pd.DataFrame:
             churn_cols[f"interface_churn_total{suffix}"] = df[down_col] + df[up_col]
     df = pd.concat([df, pd.DataFrame(churn_cols, index=df.index)], axis=1)
 
-    total_traffic = df["ifcsTrafficIn_bps"] + df["ifcsTrafficOut_bps"] + 1
-    df["error_rate"] = df["total_interface_errors"] / total_traffic
-    df["discard_rate"] = df["total_interface_discards"] / total_traffic
+    df["error_rate_in"] = df["total_interface_errors_in"] / (df["ifcsTrafficIn_bps"] + 1)
+    df["error_rate_out"] = df["total_interface_errors_out"] / (df["ifcsTrafficOut_bps"] + 1)
+    df["discard_rate_in"] = df["total_interface_discards_in"] / (df["ifcsTrafficIn_bps"] + 1)
+    df["discard_rate_out"] = df["total_interface_discards_out"] / (df["ifcsTrafficOut_bps"] + 1)
     g = df.groupby(ENTITY_COL)  # fresh -- df was just reassigned by the concats above
-    rate_cols = {
-        "error_rate_prior_7d_avg": g["error_rate"].transform(
+    rate_cols = {}
+    for rate_col in ["error_rate_in", "error_rate_out", "discard_rate_in", "discard_rate_out"]:
+        rate_cols[f"{rate_col}_prior_7d_avg"] = g[rate_col].transform(
             lambda s: s.shift(1).rolling(PRIOR_7D_PERIODS, min_periods=PRIOR_7D_MIN_PERIODS).mean()
-        ),
-        "discard_rate_prior_7d_avg": g["discard_rate"].transform(
-            lambda s: s.shift(1).rolling(PRIOR_7D_PERIODS, min_periods=PRIOR_7D_MIN_PERIODS).mean()
-        ),
-    }
+        )
     df = pd.concat([df, pd.DataFrame(rate_cols, index=df.index)], axis=1)
     return df
 
@@ -557,8 +686,7 @@ def main():
     df = df.sort_values([ENTITY_COL, "time_utc"]).reset_index(drop=True)
     # any_peer_down_samples reads like a boolean ("was any peer down") but
     # is actually sum(peer_down_samples) across all of a device's peers --
-    # a device-level COUNT (query_3_bgp_flap_target.txt:46,51). Renamed so
-    # the column states what it is. See TODO_secondary_features.md #10.
+    # a device-level COUNT. Renamed so the column states what it is.
     df = df.rename(columns={"any_peer_down_samples": "peer_down_sample_count"})
     n_cols_start = len(df.columns)
 

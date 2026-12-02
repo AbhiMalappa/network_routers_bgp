@@ -221,6 +221,7 @@ LEVEL_METRICS = [
     "cpu_high_share", "cpu_very_high_share",
     "flaps_per_peer",
     "abnormal_interface_count_increase", "abnormal_interface_count_decrease",
+    "fleet_restart_share",
 ]
 SPREAD_STAT_METRICS = [
     # query_2c_traffic_discards_volatility (traffic_* unchanged; discards_*
@@ -291,6 +292,7 @@ GROUP_B_WORST_METRICS = [
     "cpu_high_share", "cpu_very_high_share",
     "flaps_per_peer",
     "abnormal_interface_count_increase", "abnormal_interface_count_decrease",
+    "fleet_restart_share",
 ]
 # Exactly redundant with two already-covered GROUP_B_WORST_METRICS columns
 # (discards_in/out_range = discards_in/out_max_in_bin - discards_in/out_
@@ -505,6 +507,18 @@ def add_derived_ratio_features(df: pd.DataFrame) -> pd.DataFrame:
     data, confirmed 15m peaks per the 16 15-minute slots per 4h bin), so
     the skew here is expected bounded burstiness, not a rare catastrophic
     reading that would distort a mean/std the way Group A's glitches do.
+
+    2026-12-02: also computes fleet_restart_share, grouped by time_utc
+    instead of ENTITY_COL -- the one exception to "every metric here is
+    per-device." Classified Group B-worst for the same reason cpu_high_
+    share/flaps_per_peer are: a zero-inflated proportion, not an additive
+    count.
+
+    Also computes error_share_of_discards_in (errors / (errors +
+    discards), IN direction only -- OUT is ~100% zero, no discriminating
+    power). Raw-only like the burst ratios above -- too sparse per-device
+    for a rolling window, kept for the real information it carries on the
+    rows where it IS defined.
     """
     def safe_div(num_col: str, den_col: str) -> pd.Series:
         return df[num_col] / df[den_col].replace(0, np.nan)
@@ -553,6 +567,35 @@ def add_derived_ratio_features(df: pd.DataFrame) -> pd.DataFrame:
     delta = df.groupby(ENTITY_COL)["abnormal_interface_count"].diff()
     df["abnormal_interface_count_increase"] = delta.clip(lower=0)
     df["abnormal_interface_count_decrease"] = (-delta).clip(lower=0)
+
+    # fleet_restart_share: what fraction of devices reporting health data
+    # THIS BIN show restart_flag == 1 -- a bin-level signal (grouped by
+    # time_utc, not ENTITY_COL), broadcast to every device's row for that
+    # bin. Confirmed real on the full 6-month pull: 51.6% of all restarts
+    # land in the 04:00 UTC hour alone -- a recurring maintenance-window
+    # signature, not noise (see docs/derived_feature_metrics.md).
+    g_time = df.groupby("time_utc")["restart_flag"]
+    n_valid = g_time.transform("count")
+    n_restart = (df["restart_flag"] == 1).groupby(df["time_utc"]).transform("sum")
+    df["fleet_restart_share"] = n_restart / n_valid.replace(0, np.nan)
+
+    # error_share_of_discards_in: what fraction of this bin's worst-
+    # interface drop activity (errors + discards, in direction only) is
+    # actual errors rather than benign policy drops. Bounded [0, 1]: 0 =
+    # pure discards ("clean"), 1 = pure errors, NaN when neither occurred.
+    # Verified on real data: 55.5% clean, 4.1% pure-errors, the rest a
+    # real mixed population -- not redundant with the raw discard count
+    # the way a fixed-utilization-threshold version would have been (see
+    # module docstring). OUT direction deliberately NOT built:
+    # worst_interface_errors_out is nonzero on effectively 0 rows fleet-
+    # wide, so the OUT share would be ~100% zero -- no discriminating
+    # information. Raw-only -- NOT in LEVEL_METRICS/any GROUP_*_METRICS
+    # list, same reasoning as errors_in_burst_ratio/discards_in_burst_
+    # ratio: 41.9% of devices never see a defined value and the median
+    # device sees it once in its whole history, so a rolling window would
+    # almost never meet min_periods.
+    _err_in, _disc_in = df["worst_interface_errors_in"], df["worst_interface_discards_in"]
+    df["error_share_of_discards_in"] = _err_in / (_err_in + _disc_in).replace(0, np.nan)
 
     return df
 
@@ -621,6 +664,85 @@ def add_slope(df: pd.DataFrame) -> pd.DataFrame:
         denom = n * Sxx - Sx * Sx
         slope_cols[f"{m}_slope_prior_48h"] = (n * Sxy - Sx * Sy) / denom.where(denom != 0)
     return pd.concat([df, pd.DataFrame(slope_cols, index=df.index)], axis=1)
+
+
+def _single_metric_slope(df: pd.DataFrame, col: str, window: int, min_periods: int) -> pd.Series:
+    """OLS slope of df[col] over `window` prior buckets, per device --
+    identical closed-form formula to add_slope() above, extracted for
+    metrics that sit outside the Group A/B/C system entirely: already-
+    normalized ratios (error_rate_in/out, discard_rate_in/out) that get
+    a slope but deliberately not the full zscore/std treatment (see
+    add_misc_derived_features()), and error_share_of_discards_in_slope_
+    prior_48h, a diagnostic-only column not meant to carry the same
+    fleet-wide statistical expectations as a primary feature -- built for
+    root-cause/exploratory analysis of a specific device around a
+    specific incident, where this metric is far more likely to actually
+    be defined than across the fleet at large, not for a model trained
+    indiscriminately across every row.
+
+    2026-12-02: verified on real data that this formula stays well-
+    behaved on a metric that's mostly (not entirely) zero -- max |slope|
+    0.022 on error_rate_in, no degenerate blow-ups -- the earlier 2026-
+    11-13 decision to withhold the richer slope/z-score treatment from
+    these ratios didn't anticipate that this specific piece (slope, not
+    the full treatment) would hold up fine."""
+    idx = df.groupby(ENTITY_COL).cumcount().astype(float)
+    g = df.groupby(ENTITY_COL)
+    y = g[col].transform(lambda s: s.shift(1))
+    idx_masked = idx.where(y.notna())
+
+    def roll(s):
+        return s.groupby(df[ENTITY_COL]).transform(
+            lambda v: v.rolling(window, min_periods=min_periods).sum()
+        )
+
+    n = y.groupby(df[ENTITY_COL]).transform(
+        lambda v: v.rolling(window, min_periods=min_periods).count()
+    )
+    Sx, Sxx, Sxy, Sy = roll(idx_masked), roll(idx_masked ** 2), roll(idx_masked * y), roll(y)
+    denom = n * Sxx - Sx * Sx
+    return (n * Sxy - Sx * Sy) / denom.where(denom != 0)
+
+
+def _windowed_burstiness(df: pd.DataFrame, col: str, window: int, min_periods: int) -> pd.Series:
+    """Scale-free burstiness, B = (std - mean) / (std + mean), over the
+    prior `window` buckets -- bounded [-1, 1] whenever mean >= 0 (std is
+    always >= 0 by definition). Unlike the coefficient of variation
+    (std/mean) it's an alternative to: CV happens to stay bounded on this
+    project's real data too (verified: exactly sqrt(window_size) for the
+    single-spike-in-an-otherwise-zero-window case that dominates these
+    zero-inflated metrics), but only because of that specific sparsity
+    pattern, not as a general guarantee -- B needs no such luck, AS LONG
+    AS the underlying metric can't go negative. B=1 means maximally
+    bursty (variance >> level), B=-1 means perfectly regular (zero
+    variance), B=0 means variance == level (Poisson-like).
+
+    Of the 7 metrics this is applied to, 6 are non-negative BY
+    CONSTRUCTION (counts, or a count-like numerator over a non-negative
+    denominator): device_flap_count, error_rate_in/out, discard_rate_
+    in/out. module_temp_worst_C is non-negative only EMPIRICALLY for this
+    fleet (indoor equipment, observed min 12.3 degC) -- not a guaranteed
+    invariant the way the others are; a future pull with an outdoor/sub-
+    freezing device could in principle push its mean negative and widen
+    this metric's bound beyond [-1, 1]. Not re-derived as a MAD-based
+    statistic to guard against that -- would reintroduce Group A's own
+    reason for existing (outlier robustness) onto a metric that isn't
+    Group A and doesn't need it on today's real data.
+
+    Not the same B as Group A's MAD-based robustness story -- this uses
+    plain mean/std, which is fine for metrics that aren't outlier-
+    contaminated the way Group A's traffic/bps fields are (verified: none
+    of the 7 metrics this is applied to are Group A members)."""
+    g = df.groupby(ENTITY_COL)[col]
+    shifted = g.transform(lambda s: s.shift(1))
+    mean = shifted.groupby(df[ENTITY_COL]).transform(
+        lambda v: v.rolling(window, min_periods=min_periods).mean()
+    )
+    std = shifted.groupby(df[ENTITY_COL]).transform(
+        lambda v: v.rolling(window, min_periods=min_periods).std()
+    )
+    denom = std + mean
+    return (std - mean) / denom.where(denom != 0)
 
 
 def add_zscore_group_c(df: pd.DataFrame) -> pd.DataFrame:
@@ -774,7 +896,13 @@ def add_misc_derived_features(df: pd.DataFrame) -> pd.DataFrame:
     2026-12-01: the old single combined error_rate/discard_rate referenced
     total_interface_errors/total_interface_discards, which no longer exist
     under those names now that errors/discards are never summed across
-    direction (same reasoning as interface_churn_imbalance/_total)."""
+    direction (same reasoning as interface_churn_imbalance/_total).
+    2026-12-02: also flap_during_fleet_restart_cluster -- no lag of its
+    own, see below -- a _slope_prior_48h on each of the four rate
+    columns plus error_share_of_discards_in (see _single_metric_slope()
+    and add_derived_ratio_features()), and _burstiness_prior_24h/_7d on
+    the four rate columns, bias_current_worst_mA, module_temp_worst_C,
+    and device_flap_count (see _windowed_burstiness())."""
     df["recently_rebooted_24h"] = (df["uptime_hrs"] < 24).astype("Int64")
     df["recently_rebooted_48h"] = (df["uptime_hrs"] < 48).astype("Int64")
     df.loc[df["uptime_hrs"].isna(), ["recently_rebooted_24h", "recently_rebooted_48h"]] = pd.NA
@@ -809,6 +937,62 @@ def add_misc_derived_features(df: pd.DataFrame) -> pd.DataFrame:
             lambda s: s.shift(1).rolling(PRIOR_7D_PERIODS, min_periods=PRIOR_7D_MIN_PERIODS).mean()
         )
     df = pd.concat([df, pd.DataFrame(rate_cols, index=df.index)], axis=1)
+
+    # 2026-12-02: slope on each traffic-normalized rate (see _single_
+    # metric_slope() docstring for why this is safe despite each rate
+    # being mostly zero) -- "is the error/discard rate climbing", paired
+    # with ifcsTrafficIn/Out_bps's OWN slope (already a Group A feature)
+    # so a model can learn "errors rising while traffic isn't" from the
+    # two existing/new features directly, with no hand-crafted AND flag.
+    slope_cols = {}
+    for rate_col in ["error_rate_in", "error_rate_out", "discard_rate_in", "discard_rate_out"]:
+        slope_cols[f"{rate_col}_slope_prior_48h"] = _single_metric_slope(
+            df, rate_col, PRIOR_48H_PERIODS, PRIOR_48H_MIN_PERIODS
+        )
+    # error_share_of_discards_in_slope_prior_48h: diagnostic-only, see
+    # add_derived_ratio_features()'s docstring -- NOT a claim this is
+    # dense enough for fleet-wide model training, kept for root-cause
+    # analysis of a specific device/incident where it's more likely to
+    # actually be defined.
+    slope_cols["error_share_of_discards_in_slope_prior_48h"] = _single_metric_slope(
+        df, "error_share_of_discards_in", PRIOR_48H_PERIODS, PRIOR_48H_MIN_PERIODS
+    )
+    df = pd.concat([df, pd.DataFrame(slope_cols, index=df.index)], axis=1)
+
+    # 2026-12-02: scale-free burstiness (see _windowed_burstiness()) on
+    # exactly the metrics named in the original to-do -- in/out errors,
+    # in/out discards (the device-level rate ratios, not the per-interface
+    # Group B versions already handled above), bias current, module
+    # temperature, and device_flap_count. None of these are Group A
+    # members, so plain mean/std is fine -- no MAD variant needed.
+    burst_cols = {}
+    for m in ["error_rate_in", "error_rate_out", "discard_rate_in", "discard_rate_out",
+              "bias_current_worst_mA", "module_temp_worst_C", "device_flap_count"]:
+        burst_cols[f"{m}_burstiness_prior_24h"] = _windowed_burstiness(
+            df, m, PRIOR_24H_PERIODS, PRIOR_24H_MIN_PERIODS
+        )
+        burst_cols[f"{m}_burstiness_prior_7d"] = _windowed_burstiness(
+            df, m, PRIOR_7D_PERIODS, PRIOR_7D_MIN_PERIODS
+        )
+    df = pd.concat([df, pd.DataFrame(burst_cols, index=df.index)], axis=1)
+
+    # flap_during_fleet_restart_cluster: device_flap_count > 0 in a bin
+    # where fleet_restart_share is elevated (mean + 2*std across DISTINCT
+    # bins -- not per-row, which would double-count a bin once per device
+    # reporting in it). Same precedent as restart_co_occurring_flap (a
+    # device's own flap vs. its own restart), now at the fleet level --
+    # and, like that flag, gets no lag of its own. NA (not False) when
+    # device_flap_count is unknown (no bgp data this bin, 29% of rows) --
+    # same "NA means unknown, not confirmed" discipline restart_co_
+    # occurring_flap already follows; a plain bool comparison against NaN
+    # silently reads as False, which would wrongly claim "confirmed no
+    # cluster-flap" instead of "don't know."
+    per_bin_share = df.drop_duplicates("time_utc")["fleet_restart_share"]
+    cluster_threshold = per_bin_share.mean() + 2 * per_bin_share.std()
+    df["flap_during_fleet_restart_cluster"] = pd.array(
+        (df["device_flap_count"] > 0) & (df["fleet_restart_share"] > cluster_threshold), dtype="boolean"
+    )
+    df.loc[df["device_flap_count"].isna(), "flap_during_fleet_restart_cluster"] = pd.NA
     return df
 
 

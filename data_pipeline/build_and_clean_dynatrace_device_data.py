@@ -69,10 +69,19 @@ What changed from the 14/15-query version:
 Still unchanged from the 14-query version: the dense-grid reindex, the
 stuck-reading detection for bias_current_avg_mA/power_avg_dBm/module_temp_
 avg_C/temp_value (still a real check, not dead code -- only the optical
-floor-check was confirmed dead), flat_cpu_device/chronic_flap_window/
-restart_co_occurring_flap/valid_flap_count, and device_metadata (still the
-old CSV -- no new query_6 pull provided yet; devDescription-based firmware
-parsing is a separate, additive step once that lands).
+floor-check was confirmed dead), flat_cpu_device/chronic_flap_window, and
+device_metadata (still the old CSV -- no new query_6 pull provided yet;
+devDescription-based firmware parsing is a separate, additive step once
+that lands).
+
+2026-12-02: added false-restart correction (restart_flag_false_positive)
+ahead of restart_co_occurring_flap/valid_flap_count -- a source-switch
+artifact (HA pair / SNMP-agent restart) can make a device's uptime dip
+to near-zero for exactly one bin, wrongly setting restart_flag, then jump
+back to its original pre-dip trajectory the next bin. Confirmed against a
+real example once the full 6-month pull landed (not detectable on the
+October sample alone -- 0 occurrences there); see build()'s own comment
+for the exact case and the threshold's justification.
 
 Output: data/processed/cleaned_device_level_data.parquet
 """
@@ -476,6 +485,34 @@ def build() -> pd.DataFrame:
         merged[f"{metric}_stuck_reading"] = mask
         merged.loc[mask, metric] = float("nan")
 
+    # False-restart correction: a bin's restart_flag==1 reading is a
+    # source-switch artifact (HA pair / SNMP-agent restart, not a real
+    # device reboot) if the VERY NEXT bin's uptime_hrs rises by far more
+    # than one bucket's worth of real elapsed time — physically
+    # impossible for an uninterrupted uptime counter (uptime can increase
+    # by at most the wall-clock time that elapsed), and only explained by
+    # the dip itself being wrong. Confirmed against a real example in the
+    # full 6-month pull: CUSTOM_DEVICE-176CCD9E0B2C1247 on 2026-09-01 —
+    # 316.5h -> 0.03h (restart_flag wrongly set to 1) -> 324.5h one bin
+    # later, exactly matching the ORIGINAL pre-dip trajectory (316.5 + 8h
+    # across the two elapsed bins) as if the dip never happened. The 2h
+    # threshold is far above the 99.999th percentile of ordinary jitter
+    # (2.4h) and far below every real anomaly found (8h+, 320h+) — fleet-
+    # wide only 1 of 1,564 restart_flag==1 bins is a false positive.
+    # restart_flag is CORRECTED in place (1 -> 0), not nulled — the
+    # jump-back is positive evidence no restart happened, not uncertainty
+    # — same "confirmed, not unknown" distinction chronic_flap_window
+    # below relies on. Must run on the dense grid (reindex_to_dense_grid
+    # already applied above) so consecutive rows are always exactly one
+    # real bucket apart.
+    UPTIME_JUMP_EXCESS_HOURS = 2
+    g_uptime = merged.groupby(ENTITY_COL)["uptime_hrs"]
+    uptime_excess = g_uptime.diff() - BUCKET_HOURS
+    next_bin_excess = uptime_excess.groupby(merged[ENTITY_COL]).shift(-1)
+    false_restart_mask = (merged["restart_flag"] == 1) & (next_bin_excess > UPTIME_JUMP_EXCESS_HOURS)
+    merged["restart_flag_false_positive"] = false_restart_mask.fillna(False)
+    merged.loc[merged["restart_flag_false_positive"], "restart_flag"] = 0
+
     # chronic_flap_window: NA (not False) where bgp data is missing for
     # this bin — "unknown" is not the same as "confirmed not chronic".
     merged["chronic_flap_window"] = pd.array(
@@ -519,6 +556,8 @@ def summarize(df: pd.DataFrame) -> None:
             print(f"  {flag:36s} {n_rows:7d} rows  {n_dev:5d} devices  (guard: {guard_col}, {key})")
     print(f"\nflat_cpu_device rows: {df['flat_cpu_device'].sum()} "
           f"({df.loc[df['flat_cpu_device'], ENTITY_COL].nunique()} devices)")
+    print(f"restart_flag_false_positive rows corrected: {df['restart_flag_false_positive'].sum()} "
+          f"({df.loc[df['restart_flag_false_positive'], ENTITY_COL].nunique()} devices)")
     for metric in STUCK_VALUE_METRICS:
         flag = f"{metric}_stuck_reading"
         print(f"{flag} rows nulled: {df[flag].sum()} "

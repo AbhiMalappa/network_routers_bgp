@@ -244,20 +244,40 @@ exact formulas:
 
 Plus, unaffected by the Group A/B/C split: **prior-lag only**
 (`_prior_24h`/`_7d` SUM, or AVG for a ratio) for the 59 Splunk log-derived
-base columns, `device_flap_count`, `valid_flap_count`, `num_peers_
-flapped`, `peer_down_sample_count`, `flap_concentration`, the 11 hardware
-abnormal flags and their `any_hardware_abnormal` rollup, `restart_flag`,
-and the 4 `_stuck_reading` diagnostic flags; **per-source coverage
-features** (missing-bins count, lifetime-observed-bins count, hours-
-since-last-real-reading — one triplet per `has_X_data` source);
-**post-reboot risk window** (`recently_rebooted_24h`/`_48h`); **interface
-churn imbalance and total** (down − up, and down + up, at each lag
-horizon — kept as a pair since imbalance alone can't tell "nothing
-happened" apart from "a lot of symmetric churn"); and **traffic-
-normalized error/discard rate**, kept direction-matched
-(`error_rate_in`/`_out`, `discard_rate_in`/`_out`, + `_prior_7d_avg`) for
-the same reason interface errors/discards are never summed across
+base columns, `valid_flap_count`, `num_peers_flapped`, `peer_down_
+sample_count`, `flap_concentration`, the 11 hardware abnormal flags and
+their `any_hardware_abnormal` rollup, `restart_flag`, and the 4
+`_stuck_reading` diagnostic flags; **per-source coverage features**
+(missing-bins count, lifetime-observed-bins count, hours-since-last-
+real-reading — one triplet per `has_X_data` source); **post-reboot risk
+window** (`recently_rebooted_24h`/`_48h`); **interface churn imbalance
+and total** (down − up, and down + up, at each lag horizon — kept as a
+pair since imbalance alone can't tell "nothing happened" apart from "a
+lot of symmetric churn"); and **traffic-normalized error/discard rate**,
+kept direction-matched (`error_rate_in`/`_out`, `discard_rate_in`/`_out`)
+for the same reason interface errors/discards are never summed across
 direction.
+
+A handful of metrics get bespoke treatment beyond the generic patterns
+above, outside the Group A/B/C system entirely: `error_rate_in`/`_out`,
+`discard_rate_in`/`_out`, and `device_flap_count` each get a
+`_slope_prior_48h` and a `_burstiness_prior_24h`/`_7d` (`B = (std -
+mean) / (std + mean)`, bounded [-1, 1] — a scale-free alternative to the
+coefficient of variation, chosen for its bound holding by construction
+rather than by this data's own sparsity happening to keep CV in check
+too). `error_share_of_discards_in` (errors ÷ (errors + discards),
+device-level drop-event character, IN direction only) is raw-only — too
+sparse per-device for a rolling window — but still gets one diagnostic-
+only `_slope_prior_48h`, kept for root-cause analysis of a single
+device/incident rather than fleet-wide model training.
+`fleet_restart_share` (the one metric here grouped by `time_utc` instead
+of per-device) and `flap_during_fleet_restart_cluster` cover fleet-wide
+restart clustering — a real recurring maintenance-window signature
+(51.6% of all restarts land in the same UTC hour) — as a proxy for
+planned work when no SNOW ticket matched. `restart_flag_false_positive`
+(Stage 1, not Stage 6) corrects a rare source-switch artifact (an HA
+pair or SNMP-agent restart masquerading as a device reboot) before it
+can corrupt `restart_co_occurring_flap`/`valid_flap_count` downstream.
 
 **Output:** `processed/bgp_combined_data_table.parquet` — the pipeline's
 final deliverable.

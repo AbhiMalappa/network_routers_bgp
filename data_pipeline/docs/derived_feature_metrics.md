@@ -39,7 +39,7 @@ treatment:
   `worst_interface_bps_out_avg`, `worst_interface_bps_out_max`,
   `worst_interface_util_out_avg_pct`, `worst_interface_util_out_peak_pct`,
   `power_volatility_std`, `power_volatility_range`.
-- **Group B** (56 columns, zero-inflated counts and per-bucket worst/
+- **Group B** (57 columns, zero-inflated counts and per-bucket worst/
   spread snapshots): no trend/z-score/volatility at all. Splits further
   into three treatments, see below.
 - **Group C** (48 columns, everything else — no evidence of Group A's
@@ -62,7 +62,7 @@ treatment:
   `discards_out_burst_ratio`, `bps_in_peak_to_avg`, `bps_out_peak_to_avg`,
   `util_in_peak_to_avg`, `util_out_peak_to_avg`.
 
-Group B's three sub-treatments (56 columns total):
+Group B's three sub-treatments (57 columns total):
 - **Counts** (20): `total_interface_errors_in`, `total_interface_errors_
   out`, `total_interface_discards_in`, `total_interface_discards_out`,
   `num_interfaces_with_errors_in`, `num_interfaces_with_errors_out`,
@@ -72,7 +72,7 @@ Group B's three sub-treatments (56 columns total):
   `interfaces_with_invalid_slots_out`, `interfaces_changed_state`,
   `optics_abnormal_sensors`, `rx_dark_sensors`, `tx_dark_sensors`,
   `traffic_in_invalid_slots`, `traffic_out_invalid_slots`.
-- **Worst/spread-of-a-bucket snapshots** (34): `worst_interface_errors_
+- **Worst/spread-of-a-bucket snapshots** (35): `worst_interface_errors_
   in`, `worst_interface_errors_out`, `worst_interface_discards_in`,
   `worst_interface_discards_out`, `discards_in_min_in_bin`, `discards_in_
   max_in_bin`, `discards_out_min_in_bin`, `discards_out_max_in_bin`,
@@ -88,7 +88,7 @@ Group B's three sub-treatments (56 columns total):
   out_nonzero_share`, `discards_in_nonzero_share`, `discards_out_nonzero_
   share`, `interface_down_share`, `cpu_high_share`, `cpu_very_high_share`,
   `flaps_per_peer`, `abnormal_interface_count_increase`, `abnormal_
-  interface_count_decrease`.
+  interface_count_decrease`, `fleet_restart_share`.
 - **Redundant, no lag** (2): `discards_in_range`, `discards_out_range`
   (each exactly `..._max_in_bin − ..._min_in_bin` for its own direction,
   carries no information beyond those two columns).
@@ -287,6 +287,89 @@ confirmed zero.
   that nets out," and "got worse" vs. "got better" (plausibly a
   post-maintenance recovery) are different signals.
 
+- `fleet_restart_share` = (devices with `restart_flag == 1` this bin) /
+  (devices reporting health data this bin), grouped by `time_utc` instead
+  of per-device — the one exception to "every metric here is per-device."
+  51.6% of all restarts fleet-wide land in the 04:00 UTC hour alone, a
+  recurring maintenance-window signature. Group B-worst, same rolling-MAX
+  lag as any other zero-inflated proportion.
+
+- `error_share_of_discards_in` = `worst_interface_errors_in /
+  (worst_interface_errors_in + worst_interface_discards_in)`. Bounded
+  [0, 1]: 0 = pure discards ("clean" policy drop), 1 = pure errors, NaN
+  when neither occurred this bin. 55.5% clean, 4.1% pure-errors, the rest
+  a real mixed population — not redundant with the raw discard count.
+  OUT direction NOT built: `worst_interface_errors_out` is nonzero on
+  effectively 0 rows fleet-wide, so the OUT share would be ~100% zero.
+  Raw-only — same reasoning as the burst ratios above: 41.9% of devices
+  never see a defined value, median device sees it once ever.
+
+### `restart_flag_false_positive` (Stage 1, not Stage 6)
+Point-in-time diagnostic flag, computed in
+`build_and_clean_dynatrace_device_data.py` — marks a bin whose
+`restart_flag == 1` reading was a source-switch artifact (HA pair /
+SNMP-agent restart), not a real reboot: the device's `uptime_hrs` rose by
+more than 2h beyond what elapsed time alone explains in the VERY NEXT
+bin, which is only possible if the dip itself was wrong. `restart_flag`
+is corrected to 0 at that row (not nulled — the jump-back is positive
+evidence no restart happened). Confirmed against one real case fleet-
+wide once the full 6-month pull landed (0 occurrences in the October
+sample alone): `CUSTOM_DEVICE-176CCD9E0B2C1247`, 2026-09-01 — uptime
+316.5h → 0.03h (false restart_flag) → 324.5h one bin later, exactly
+matching the original pre-dip trajectory. No lag of its own.
+
+### `flap_during_fleet_restart_cluster`
+`device_flap_count > 0` AND this bin's `fleet_restart_share` exceeds
+mean + 2×std (computed across distinct bins, not per-row). Same
+precedent as `restart_co_occurring_flap` (a device's own flap vs. its
+own restart), now at the fleet level — closes the "no-ticket maintenance
+proxy" gap `haiku_predictability` can't cover when no SNOW ticket
+matched. `NA` (not `False`) when `device_flap_count` is unknown — no
+bgp data this bin, 29% of rows — same "NA means unknown" discipline
+`restart_co_occurring_flap` already follows. No lag of its own, same as
+`restart_co_occurring_flap`.
+
+### `_slope_prior_48h` on `error_rate_in/out`, `discard_rate_in/out`,
+and `error_share_of_discards_in`
+Same closed-form OLS slope formula as the primary `_slope_prior_48h`
+definition above, applied to five already-normalized ratios that sit
+outside the Group A/B/C system entirely (see `_single_metric_slope()`).
+Verified well-behaved despite each base ratio being mostly zero — e.g.
+`error_rate_in_slope_prior_48h` stays bounded (max |slope| 0.022 on real
+data), not the degenerate blow-up a slope on a genuinely-zero-inflated-
+with-explosive-tail metric would produce. `error_rate_out_slope_
+prior_48h` is correctly always exactly 0 in the October sample —
+`error_rate_out` itself is a perfectly constant 0 there (out-errors are
+effectively nonexistent fleet-wide), so a flat input correctly slopes to
+flat, not a bug. `error_share_of_discards_in_slope_prior_48h` is kept
+diagnostic-only (same status as `error_share_of_discards_in` itself) —
+not a claim it's dense enough for fleet-wide model training, kept for
+root-cause analysis of a specific device/incident where activity (and
+so this metric) is more likely to actually be defined than across the
+fleet at large.
+
+### `_burstiness_prior_24h` / `_burstiness_prior_7d` on `error_rate_in/out`,
+`discard_rate_in/out`, `bias_current_worst_mA`, `module_temp_worst_C`,
+and `device_flap_count`
+Scale-free burstiness, `B = (std - mean) / (std + mean)`, over the same
+24h/7d windows `_std_prior_24h/_7d` uses (see `_windowed_burstiness()`).
+Chosen over the coefficient of variation (`std/mean`) it's an
+alternative to: CV happens to stay bounded on this project's real data
+too (exactly `sqrt(window_size)` for the single-spike-in-an-otherwise-
+zero-window case that dominates these zero-inflated metrics — verified
+2.449 = √6 for the 24h/6-bucket window), but only because of that
+specific sparsity pattern, not as a general guarantee. `B` is bounded
+[-1, 1] for 6 of the 7 metrics by construction (counts, or a count-like
+numerator over a non-negative denominator); `module_temp_worst_C` is
+non-negative only empirically for this fleet (indoor equipment, observed
+min 12.3°C), not a guaranteed invariant. Applied to exactly the 7
+metrics named in the original backlog item — not the full Group A/C
+treatment list, and not re-derived as a MAD-based statistic (these 7
+aren't Group A members and don't need that robustness). `error_rate_
+out_burstiness_prior_24h/_7d` is correctly undefined (NaN) on every row
+in the October sample — `error_rate_out` is a perfect constant 0 there,
+so `std + mean == 0` everywhere, not a bug.
+
 ### `any_hardware_abnormal`
 `max(skipna=True)` across the 10 real hardware fault flags (excludes
 `any_interface_abnormal`) — equivalent to a logical OR across 0/1 flags.
@@ -387,6 +470,7 @@ Point-in-time diagnostic flag marking an optical-power floor violation
 | `flaps_per_peer` | no | no | no | no | yes | no | `device_flap_count / peer_count` |
 | `abnormal_interface_count_increase` | no | no | no | no | yes | no | `max(Δabnormal_interface_count, 0)` |
 | `abnormal_interface_count_decrease` | no | no | no | no | yes | no | `max(-Δabnormal_interface_count, 0)` |
+| `fleet_restart_share` | no | no | no | no | yes | no | grouped by `time_utc`, not per-device -- see definition above |
 | **Group B — redundant** |
 | `discards_in_range` | no | no | no | no | no | no | no lag at all -- exactly `discards_in_max_in_bin - discards_in_min_in_bin` |
 | `discards_out_range` | no | no | no | no | no | no | no lag at all -- exactly `discards_out_max_in_bin - discards_out_min_in_bin` |
@@ -442,6 +526,22 @@ Point-in-time diagnostic flag marking an optical-power floor violation
 | **Derived ratio features, no rolling-window treatment (too sparse)** |
 | `errors_in_burst_ratio` | no | no | no | no | no | no | `worst_interface_errors_in_max_15m / worst_interface_errors_in`; 83% of devices never see a defined value |
 | `discards_in_burst_ratio` | no | no | no | no | no | no | `worst_interface_discards_in_max_15m / worst_interface_discards_in`; 91% of devices never see a defined value |
+| `error_share_of_discards_in` | no | no | no | no | no | no | `worst_interface_errors_in / (worst_interface_errors_in + worst_interface_discards_in)`; 41.9% of devices never see a defined value |
+| **Diagnostic-only (not a claim of fleet-wide density; see definitions above)** |
+| `restart_flag_false_positive` | no | no | no | no | no | no | Stage 1 -- point-in-time flag, corrects `restart_flag` in place |
+| `flap_during_fleet_restart_cluster` | no | no | no | no | no | no | `device_flap_count > 0` AND `fleet_restart_share` elevated -- no lag |
+| `error_rate_in_slope_prior_48h` | n/a | n/a | n/a | no | no | no | bespoke `_single_metric_slope()`, outside the Group A/B/C system |
+| `error_rate_out_slope_prior_48h` | n/a | n/a | n/a | no | no | no | always exactly 0 in the October sample -- `error_rate_out` itself is constant there |
+| `discard_rate_in_slope_prior_48h` | n/a | n/a | n/a | no | no | no | bespoke `_single_metric_slope()` |
+| `discard_rate_out_slope_prior_48h` | n/a | n/a | n/a | no | no | no | bespoke `_single_metric_slope()` |
+| `error_share_of_discards_in_slope_prior_48h` | n/a | n/a | n/a | no | no | no | diagnostic-only, same status as `error_share_of_discards_in` |
+| `error_rate_in_burstiness_prior_24h/_7d` | n/a | n/a | n/a | no | no | no | bespoke `_windowed_burstiness()`, `B = (std-mean)/(std+mean)` |
+| `error_rate_out_burstiness_prior_24h/_7d` | n/a | n/a | n/a | no | no | no | undefined (NaN) on every row in the October sample -- `error_rate_out` is constant 0 |
+| `discard_rate_in_burstiness_prior_24h/_7d` | n/a | n/a | n/a | no | no | no | bespoke `_windowed_burstiness()` |
+| `discard_rate_out_burstiness_prior_24h/_7d` | n/a | n/a | n/a | no | no | no | bespoke `_windowed_burstiness()` |
+| `bias_current_worst_mA_burstiness_prior_24h/_7d` | n/a | n/a | n/a | no | no | no | bespoke `_windowed_burstiness()`; observed range -1.0 to -0.39 (stable, low-volatility reading) |
+| `module_temp_worst_C_burstiness_prior_24h/_7d` | n/a | n/a | n/a | no | no | no | bespoke `_windowed_burstiness()`; non-negative only empirically for this fleet, see definition above |
+| `device_flap_count_burstiness_prior_24h/_7d` | n/a | n/a | n/a | no | no | no | bespoke `_windowed_burstiness()` |
 | **BGP flap-related (own query, not in LEVEL_METRICS/SPREAD_STAT_METRICS)** |
 | `device_flap_count` | no | no | no | yes | no | no | — |
 | `valid_flap_count` | no | no | no | yes | no | no | restart-confirmed flaps zeroed out of `device_flap_count` |

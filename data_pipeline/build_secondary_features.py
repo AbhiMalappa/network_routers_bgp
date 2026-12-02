@@ -86,6 +86,21 @@ The 59 Splunk log-derived base columns, the hardware-abnormal flags (+
 any_hardware_abnormal rollup), and the has_X_data coverage features are
 unaffected by the re-pull and unchanged here.
 
+2026-12-02: added the ratio/share features the DQL queries deliberately
+leave out (DQL-lite rule -- see add_derived_ratio_features()). Each was
+classified against real Oct-pull distributions, not assumed from its
+source metric's classification or from surface resemblance to Group A's
+%>2x/%>10x pattern -- four of these (the bps/util peak-to-average ratios)
+show that same surface signature but are mathematically bounded near 16x
+by the bin's own 16-slot structure, not unbounded glitch contamination,
+so they're Group C, not Group A. Two candidates (errors_in_burst_ratio,
+discards_in_burst_ratio) are computed but get no rolling-window treatment
+at all -- 83%/91% of devices never see a single defined value across
+their whole history, so slope/z-score/volatility would just add NaN
+columns. A third (errors_out_burst_ratio) isn't built at all: its
+denominator (total_interface_errors_out) is nonzero on 1 row fleet-wide,
+so it would be defined 0.00% of the time.
+
 Input: data/processed/dynatrace_snow_splunk_combined.parquet,
        docs/log_message_text_to_feature_reference.csv (for the list of 59
        Splunk-derived base column names)
@@ -191,6 +206,21 @@ LEVEL_METRICS = [
     "temp_value",
     # SNOW (unchanged)
     "snow_ticket_count",
+    # Derived ratio/share features (2026-12-02) -- DQL-lite rule, computed
+    # in add_derived_ratio_features() from the raw fields above. NOT
+    # listed here: errors_out_burst_ratio (not built -- defined 0.00% of
+    # the time), errors_in_burst_ratio/discards_in_burst_ratio (built but
+    # deliberately excluded from this reference set -- no rolling-window
+    # treatment, see that function's docstring).
+    "errors_in_nonzero_share", "errors_out_nonzero_share",
+    "discards_in_nonzero_share", "discards_out_nonzero_share",
+    "interface_down_share",
+    "discards_out_burst_ratio",
+    "bps_in_peak_to_avg", "bps_out_peak_to_avg",
+    "util_in_peak_to_avg", "util_out_peak_to_avg",
+    "cpu_high_share", "cpu_very_high_share",
+    "flaps_per_peer",
+    "abnormal_interface_count_increase", "abnormal_interface_count_decrease",
 ]
 SPREAD_STAT_METRICS = [
     # query_2c_traffic_discards_volatility (traffic_* unchanged; discards_*
@@ -251,6 +281,16 @@ GROUP_B_WORST_METRICS = [
     "max_interface_errors_in_nonzero_samples", "max_interface_errors_out_nonzero_samples",
     "max_interface_discards_in_nonzero_samples", "max_interface_discards_out_nonzero_samples",
     "worst_interface_down_samples", "worst_peer_flap_count",
+    # 2026-12-02 additions -- derived ratio/share features (see
+    # add_derived_ratio_features() and module docstring). All zero-
+    # inflated proportions/rates/deltas on real data, not additive counts
+    # -- rolling-MAX lag ("worst recently"), not SUM.
+    "errors_in_nonzero_share", "errors_out_nonzero_share",
+    "discards_in_nonzero_share", "discards_out_nonzero_share",
+    "interface_down_share",
+    "cpu_high_share", "cpu_very_high_share",
+    "flaps_per_peer",
+    "abnormal_interface_count_increase", "abnormal_interface_count_decrease",
 ]
 # Exactly redundant with two already-covered GROUP_B_WORST_METRICS columns
 # (discards_in/out_range = discards_in/out_max_in_bin - discards_in/out_
@@ -424,6 +464,97 @@ def add_stuck_reading_lags(df: pd.DataFrame) -> pd.DataFrame:
             lambda s: s.astype(int).shift(1).rolling(PRIOR_7D_PERIODS, min_periods=PRIOR_7D_MIN_PERIODS).sum()
         )
     return pd.concat([df, pd.DataFrame(lag_cols, index=df.index)], axis=1)
+
+
+def add_derived_ratio_features(df: pd.DataFrame) -> pd.DataFrame:
+    """Ratio/share features the DQL queries deliberately leave out
+    (DQL-lite rule: queries only compute what needs per-interface,
+    per-peer, or within-bin detail; shares/ratios of the device-level
+    outputs are built here instead). Must run BEFORE add_slope/
+    add_zscore_group_c/add_mad_zscore_group_a/add_std_group_c/
+    add_mad_volatility_group_a/add_group_b_lags, since every new column
+    classified below is now in LEVEL_METRICS + one of GROUP_A/B/C_METRICS
+    and those functions read the column values, not just the names.
+
+    Zero-denominator convention: NaN, not 0 -- a 0/0 ratio is undefined,
+    not a confirmed zero (same "NaN means unknown" discipline as
+    everywhere else in this pipeline).
+
+    errors_out_burst_ratio is deliberately NOT built: its denominator
+    (total_interface_errors_out) is nonzero on only 1 of 255,220 rows
+    fleet-wide (see docs/raw_schema_mapping.md), so the ratio would be
+    defined 0.00% of the time -- a column of NaN, not a feature.
+
+    errors_in_burst_ratio and discards_in_burst_ratio ARE built but
+    deliberately carry NO further treatment (absent from every
+    GROUP_*_METRICS list): 83%/91% of devices never see a single defined
+    value across their whole history, so a 24h/7d rolling window would
+    almost never meet min_periods -- the slope/z-score/volatility
+    machinery would just add more NaN columns, not signal. The raw ratio
+    itself is kept; it's real information on the rows where it IS defined.
+
+    The bps/utilization peak-to-average ratios (and discards_out_burst_
+    ratio) show the same %>2x/%>10x surface signature Group A's traffic
+    metrics do, but are classified Group C anyway: Group A's thresholds
+    catch UNBOUNDED glitch contamination (worst ratios in the thousands);
+    these ratios are mathematically bounded near 16x by the bin's own
+    16-slot structure (an interface's own 15m max/peak can never be less
+    than its own bin total/average, and that domination survives the
+    cross-interface max() both terms go through at the query's device-
+    rollup stage -- verified 0% violation of the expected bound on real
+    data, confirmed 15m peaks per the 16 15-minute slots per 4h bin), so
+    the skew here is expected bounded burstiness, not a rare catastrophic
+    reading that would distort a mean/std the way Group A's glitches do.
+    """
+    def safe_div(num_col: str, den_col: str) -> pd.Series:
+        return df[num_col] / df[den_col].replace(0, np.nan)
+
+    # Nonzero-sample share and link-down share: fixed /16 denominator (no
+    # query exposes a true "expected samples this bin" field for 2a-ii or
+    # 2b). A rescale by a constant has IDENTICAL zero-inflation/skew shape
+    # to its source -- these inherit max_interface_*_nonzero_samples'/
+    # worst_interface_down_samples' existing Group B-worst classification,
+    # not independently re-derived.
+    df["errors_in_nonzero_share"] = df["max_interface_errors_in_nonzero_samples"] / 16
+    df["errors_out_nonzero_share"] = df["max_interface_errors_out_nonzero_samples"] / 16
+    df["discards_in_nonzero_share"] = df["max_interface_discards_in_nonzero_samples"] / 16
+    df["discards_out_nonzero_share"] = df["max_interface_discards_out_nonzero_samples"] / 16
+    df["interface_down_share"] = df["worst_interface_down_samples"] / 16
+
+    # Burst ratio per direction: max_15m / bin total. Bounded [0, 1].
+    df["errors_in_burst_ratio"] = safe_div("worst_interface_errors_in_max_15m", "worst_interface_errors_in")
+    df["discards_in_burst_ratio"] = safe_div("worst_interface_discards_in_max_15m", "worst_interface_discards_in")
+    df["discards_out_burst_ratio"] = safe_div("worst_interface_discards_out_max_15m", "worst_interface_discards_out")
+    # errors_out_burst_ratio deliberately NOT built -- see docstring.
+
+    # Peak-to-average, bps-based and utilization-%-based. Bounded >= 1.
+    df["bps_in_peak_to_avg"] = safe_div("worst_interface_bps_in_max", "worst_interface_bps_in_avg")
+    df["bps_out_peak_to_avg"] = safe_div("worst_interface_bps_out_max", "worst_interface_bps_out_avg")
+    df["util_in_peak_to_avg"] = safe_div("worst_interface_util_in_peak_pct", "worst_interface_util_in_avg_pct")
+    df["util_out_peak_to_avg"] = safe_div("worst_interface_util_out_peak_pct", "worst_interface_util_out_avg_pct")
+
+    # CPU high/very-high share: variable denominator (cpu_samples), so NOT
+    # a pure rescale -- classified independently (Group B-worst: 99.1%/
+    # 99.8% zero on real data, modest skew when nonzero).
+    df["cpu_high_share"] = safe_div("cpu_high_samples", "cpu_samples")
+    df["cpu_very_high_share"] = safe_div("cpu_very_high_samples", "cpu_samples")
+
+    # Flaps per peer (distinct from flap_concentration = num_peers_flapped
+    # / peer_count, already a raw query_3 field).
+    df["flaps_per_peer"] = safe_div("device_flap_count", "peer_count")
+
+    # abnormal_interface_count bin-to-bin change at the BIN BOUNDARY
+    # (interfaces_changed_state only catches transitions INSIDE a bin).
+    # Split into one-directional increase/decrease rather than kept as one
+    # signed delta -- same reasoning as interface_churn_imbalance/_total:
+    # a signed value alone can't distinguish "nothing happened" from "a
+    # jump that nets out," and "got worse" vs. "got better" are different
+    # signals (the latter plausibly a post-maintenance recovery).
+    delta = df.groupby(ENTITY_COL)["abnormal_interface_count"].diff()
+    df["abnormal_interface_count_increase"] = delta.clip(lower=0)
+    df["abnormal_interface_count_decrease"] = (-delta).clip(lower=0)
+
+    return df
 
 
 def add_group_b_lags(df: pd.DataFrame) -> pd.DataFrame:
@@ -692,6 +823,7 @@ def main():
 
     log_cols = load_log_cols()
 
+    df = add_derived_ratio_features(df)
     df = add_coverage_features(df)
     df = add_persistence_lags(df)
     df = add_log_lags(df, log_cols)

@@ -39,10 +39,10 @@ treatment:
   `worst_interface_bps_out_avg`, `worst_interface_bps_out_max`,
   `worst_interface_util_out_avg_pct`, `worst_interface_util_out_peak_pct`,
   `power_volatility_std`, `power_volatility_range`.
-- **Group B** (46 columns, zero-inflated counts and per-bucket worst/
+- **Group B** (56 columns, zero-inflated counts and per-bucket worst/
   spread snapshots): no trend/z-score/volatility at all. Splits further
   into three treatments, see below.
-- **Group C** (43 columns, everything else — no evidence of Group A's
+- **Group C** (48 columns, everything else — no evidence of Group A's
   problem, kept on the original mean/std treatment): `max_cpu_usage`,
   `avg_cpu_usage`, `memory_utilization_avg`, `cpu_samples`,
   `memory_samples`, `memory_util_max_in_bin`, `interfaces_with_errors_in_
@@ -58,9 +58,11 @@ treatment:
   mA`, `bias_current_avg_mA`, `module_temp_worst_C`, `module_temp_min_C`,
   `module_temp_avg_C`, `chassis_temp_worst_C`, `chassis_temp_min_C`,
   `chassis_temp_avg_C`, `temp_value`, `power_range_dBm`, `bias_current_
-  range_mA`, `module_temp_range_C`, `chassis_temp_range_C`.
+  range_mA`, `module_temp_range_C`, `chassis_temp_range_C`,
+  `discards_out_burst_ratio`, `bps_in_peak_to_avg`, `bps_out_peak_to_avg`,
+  `util_in_peak_to_avg`, `util_out_peak_to_avg`.
 
-Group B's three sub-treatments (46 columns total):
+Group B's three sub-treatments (56 columns total):
 - **Counts** (20): `total_interface_errors_in`, `total_interface_errors_
   out`, `total_interface_discards_in`, `total_interface_discards_out`,
   `num_interfaces_with_errors_in`, `num_interfaces_with_errors_out`,
@@ -70,7 +72,7 @@ Group B's three sub-treatments (46 columns total):
   `interfaces_with_invalid_slots_out`, `interfaces_changed_state`,
   `optics_abnormal_sensors`, `rx_dark_sensors`, `tx_dark_sensors`,
   `traffic_in_invalid_slots`, `traffic_out_invalid_slots`.
-- **Worst/spread-of-a-bucket snapshots** (24): `worst_interface_errors_
+- **Worst/spread-of-a-bucket snapshots** (34): `worst_interface_errors_
   in`, `worst_interface_errors_out`, `worst_interface_discards_in`,
   `worst_interface_discards_out`, `discards_in_min_in_bin`, `discards_in_
   max_in_bin`, `discards_out_min_in_bin`, `discards_out_max_in_bin`,
@@ -82,7 +84,11 @@ Group B's three sub-treatments (46 columns total):
   `max_interface_errors_in_nonzero_samples`, `max_interface_errors_out_
   nonzero_samples`, `max_interface_discards_in_nonzero_samples`, `max_
   interface_discards_out_nonzero_samples`, `worst_interface_down_
-  samples`, `worst_peer_flap_count`.
+  samples`, `worst_peer_flap_count`, `errors_in_nonzero_share`, `errors_
+  out_nonzero_share`, `discards_in_nonzero_share`, `discards_out_nonzero_
+  share`, `interface_down_share`, `cpu_high_share`, `cpu_very_high_share`,
+  `flaps_per_peer`, `abnormal_interface_count_increase`, `abnormal_
+  interface_count_decrease`.
 - **Redundant, no lag** (2): `discards_in_range`, `discards_out_range`
   (each exactly `..._max_in_bin − ..._min_in_bin` for its own direction,
   carries no information beyond those two columns).
@@ -95,7 +101,7 @@ buckets, min 10 valid). Computed via the closed-form OLS slope formula —
 `(n·Σxy − Σx·Σy) / (n·Σx² − (Σx)²)`, with every sum a plain rolling sum of a
 row-position index masked to align with valid values — not a per-window
 regression call, so it stays fully vectorized.
-Applies to: Group A and Group C (61 columns total).
+Applies to: Group A and Group C (66 columns total).
 
 ### `_zscore_vs_own_history` (Group C)
 `(current value − baseline_mean) / (baseline_std + 1e-9)`, where
@@ -203,6 +209,84 @@ can mean different problems (receive-path vs. transmit-path), so mixing
 directions in one ratio would blur that distinction. Each gets the
 `_prior_7d_avg` lag above.
 
+### Derived ratio/share features (DQL-lite rule)
+Ratios the DQL queries deliberately leave out — computed here from
+already-existing LEVEL_METRICS, each then classified into Group B-worst,
+Group C, or no further treatment on its own merits (not inherited from
+the columns it's built from, except where noted). Zero-denominator
+convention throughout: `NaN`, not 0 — a 0/0 ratio is undefined, not a
+confirmed zero.
+
+- `errors_in_nonzero_share` = `max_interface_errors_in_nonzero_samples / 16`
+- `errors_out_nonzero_share` = `max_interface_errors_out_nonzero_samples / 16`
+- `discards_in_nonzero_share` = `max_interface_discards_in_nonzero_samples / 16`
+- `discards_out_nonzero_share` = `max_interface_discards_out_nonzero_samples / 16`
+- `interface_down_share` = `worst_interface_down_samples / 16`
+
+  These five all divide by a fixed 16 (no query exposes a true "expected
+  samples this bin" field for 2a-ii or 2b) — a rescale by a constant has
+  identical zero-inflation/skew shape to its source, so each inherits its
+  source column's existing Group B-worst classification rather than being
+  independently reclassified.
+
+- `errors_in_burst_ratio` = `worst_interface_errors_in_max_15m / worst_interface_errors_in`
+- `discards_in_burst_ratio` = `worst_interface_discards_in_max_15m / worst_interface_discards_in`
+- `discards_out_burst_ratio` = `worst_interface_discards_out_max_15m / worst_interface_discards_out`
+
+  Bounded [0, 1] — an interface's own 15m max can never exceed its own
+  bin total, and that domination survives the cross-interface `max()`
+  both terms independently go through at the query's device-rollup stage
+  (verified 0% violation on real data). `errors_out_burst_ratio` is NOT
+  built: its denominator (`total_interface_errors_out`) is nonzero on
+  only 1 of 255,220 rows fleet-wide, so the ratio would be defined 0.00%
+  of the time. `errors_in_burst_ratio`/`discards_in_burst_ratio` ARE
+  built but get NO rolling-window treatment (absent from every
+  GROUP_\*_METRICS list) — 83%/91% of devices never see a single defined
+  value across their whole history, so a 24h/7d window would almost
+  never meet `min_periods`. `discards_out_burst_ratio` is populated
+  enough (38.7% defined, median 32 readings/device) for full Group C
+  treatment.
+
+- `bps_in_peak_to_avg` = `worst_interface_bps_in_max / worst_interface_bps_in_avg`
+- `bps_out_peak_to_avg` = `worst_interface_bps_out_max / worst_interface_bps_out_avg`
+- `util_in_peak_to_avg` = `worst_interface_util_in_peak_pct / worst_interface_util_in_avg_pct`
+- `util_out_peak_to_avg` = `worst_interface_util_out_peak_pct / worst_interface_util_out_avg_pct`
+
+  Bounded ≥ 1 by the same cross-interface-domination argument, mirrored:
+  an interface's own peak can't be less than its own average. These show
+  the same %>2x/%>10x surface signature Group A's traffic metrics do
+  (~90% of devices >2x their own median, worst ratio ~15.6-15.76x), but
+  are classified **Group C, not Group A** — the skew here is a
+  mathematical ceiling from the bin's own 16 fifteen-minute slots (worst
+  ratios land right at ~16x), not unbounded glitch contamination the way
+  Group A's thousands-x outliers are, so it won't distort a mean/std the
+  way Group A's median/MAD treatment exists to guard against.
+
+- `cpu_high_share` = `cpu_high_samples / cpu_samples`
+- `cpu_very_high_share` = `cpu_very_high_samples / cpu_samples`
+
+  Group B-worst: 99.1%/99.8% zero on real data, modest skew when nonzero
+  (worst ratio 6.5x/2.7x) — a zero-inflated proportion, not an additive
+  count, so rolling-MAX lag, not SUM.
+
+- `flaps_per_peer` = `device_flap_count / peer_count`
+
+  Distinct from `flap_concentration` (`num_peers_flapped / peer_count`,
+  already a raw query_3 field). Group B-worst: 99.5% zero, worst ratio
+  6.5x when nonzero.
+
+- `abnormal_interface_count_increase` = `max(Δabnormal_interface_count, 0)`
+- `abnormal_interface_count_decrease` = `max(-Δabnormal_interface_count, 0)`
+
+  Bin-to-bin change in `abnormal_interface_count` at the BIN BOUNDARY
+  (`interfaces_changed_state` only catches transitions inside a bin).
+  98.2% zero, real ±26/-13 excursions on the rest. Split into two
+  one-directional Group B-worst columns rather than kept as one signed
+  delta — same reasoning as `interface_churn_imbalance`/`_total`: a
+  signed value alone can't distinguish "nothing happened" from "a jump
+  that nets out," and "got worse" vs. "got better" (plausibly a
+  post-maintenance recovery) are different signals.
+
 ### `any_hardware_abnormal`
 `max(skipna=True)` across the 10 real hardware fault flags (excludes
 `any_interface_abnormal`) — equivalent to a logical OR across 0/1 flags.
@@ -293,6 +377,16 @@ Point-in-time diagnostic flag marking an optical-power floor violation
 | `max_interface_discards_out_nonzero_samples` | no | no | no | no | yes | no | — |
 | `worst_interface_down_samples` | no | no | no | no | yes | no | — |
 | `worst_peer_flap_count` | no | no | no | no | yes | no | — |
+| `errors_in_nonzero_share` | no | no | no | no | yes | no | `max_interface_errors_in_nonzero_samples / 16` |
+| `errors_out_nonzero_share` | no | no | no | no | yes | no | `max_interface_errors_out_nonzero_samples / 16` |
+| `discards_in_nonzero_share` | no | no | no | no | yes | no | `max_interface_discards_in_nonzero_samples / 16` |
+| `discards_out_nonzero_share` | no | no | no | no | yes | no | `max_interface_discards_out_nonzero_samples / 16` |
+| `interface_down_share` | no | no | no | no | yes | no | `worst_interface_down_samples / 16` |
+| `cpu_high_share` | no | no | no | no | yes | no | `cpu_high_samples / cpu_samples` |
+| `cpu_very_high_share` | no | no | no | no | yes | no | `cpu_very_high_samples / cpu_samples` |
+| `flaps_per_peer` | no | no | no | no | yes | no | `device_flap_count / peer_count` |
+| `abnormal_interface_count_increase` | no | no | no | no | yes | no | `max(Δabnormal_interface_count, 0)` |
+| `abnormal_interface_count_decrease` | no | no | no | no | yes | no | `max(-Δabnormal_interface_count, 0)` |
 | **Group B — redundant** |
 | `discards_in_range` | no | no | no | no | no | no | no lag at all -- exactly `discards_in_max_in_bin - discards_in_min_in_bin` |
 | `discards_out_range` | no | no | no | no | no | no | no lag at all -- exactly `discards_out_max_in_bin - discards_out_min_in_bin` |
@@ -340,6 +434,14 @@ Point-in-time diagnostic flag marking an optical-power floor violation
 | `bias_current_range_mA` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | — |
 | `module_temp_range_C` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | — |
 | `chassis_temp_range_C` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | — |
+| `discards_out_burst_ratio` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | `worst_interface_discards_out_max_15m / worst_interface_discards_out` |
+| `bps_in_peak_to_avg` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | `worst_interface_bps_in_max / worst_interface_bps_in_avg` |
+| `bps_out_peak_to_avg` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | `worst_interface_bps_out_max / worst_interface_bps_out_avg` |
+| `util_in_peak_to_avg` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | `worst_interface_util_in_peak_pct / worst_interface_util_in_avg_pct` |
+| `util_out_peak_to_avg` | yes | `_zscore_vs_own_history` | `_std_prior_24h/_7d` | no | no | no | `worst_interface_util_out_peak_pct / worst_interface_util_out_avg_pct` |
+| **Derived ratio features, no rolling-window treatment (too sparse)** |
+| `errors_in_burst_ratio` | no | no | no | no | no | no | `worst_interface_errors_in_max_15m / worst_interface_errors_in`; 83% of devices never see a defined value |
+| `discards_in_burst_ratio` | no | no | no | no | no | no | `worst_interface_discards_in_max_15m / worst_interface_discards_in`; 91% of devices never see a defined value |
 | **BGP flap-related (own query, not in LEVEL_METRICS/SPREAD_STAT_METRICS)** |
 | `device_flap_count` | no | no | no | yes | no | no | — |
 | `valid_flap_count` | no | no | no | yes | no | no | restart-confirmed flaps zeroed out of `device_flap_count` |

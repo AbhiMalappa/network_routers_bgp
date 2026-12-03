@@ -197,8 +197,14 @@ alias matches — never guess among multiple candidates), then left-joins:
 
 - the 59-column Splunk log feature table (`log_features_wide.parquet`) — a
   device with log coverage but no activity in a given bucket gets `0`
-  (confirmed no activity); a device with no log coverage at all, or no
-  resolvable Splunk key, gets `NaN` (unknown) — these are not the same thing.
+  (confirmed no activity); a device with no log coverage at all, no
+  resolvable Splunk key, or a bucket outside the Splunk pull's own time
+  range, gets `NaN` (unknown) — these are not the same thing. The time-
+  range check matters because Splunk SPL omits zero-count rows entirely,
+  so a missing row for a period Splunk was never asked about carries no
+  information — without it, a device-level-only coverage check would
+  wrongly read "no data because nobody asked" as "confirmed zero" the
+  first time Dynatrace's pulled range outran Splunk's.
 - device platform/tier, one-hot encoded (top-10-by-device-count +
   "Others" binning, computed over devices actually present in this table).
 - `router_type`/`network_type` (already on the Dynatrace side from Stage 1's

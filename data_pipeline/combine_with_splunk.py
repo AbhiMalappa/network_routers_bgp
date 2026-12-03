@@ -112,11 +112,25 @@ def merge_log_features(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
     Splunk key, time_utc), returning the merged frame and the list of log
     feature column names added. Devices with log coverage but no matching
     bucket get 0 (confirmed no activity); devices with no log coverage at
-    all, OR no resolvable Splunk key at all, get NaN (unknown)."""
+    all, OR no resolvable Splunk key at all, get NaN (unknown).
+
+    2026-12-03 fix: "no matching bucket" only means "confirmed zero" when
+    the bucket's time_utc actually falls inside the Splunk pull's own
+    time range -- Splunk SPL omits zero-count rows entirely, so a missing
+    row for a time period Splunk was never asked about carries no
+    information at all, the same as a device with no coverage. The
+    original device-level-only `is_covered` check conflated the two: it
+    silently assumed Dynatrace's and Splunk's pulled ranges always match,
+    which broke the first time they didn't (Dynatrace reached November
+    before a November Splunk export existed -- 83% of November rows
+    across all 59 log-derived columns were wrongly filled 0 instead of
+    staying NaN, caught via spot-checking the final table against the
+    known raw-pull gap, not by this script's own logic)."""
     log_wide = pd.read_parquet(LOG_FEATURES_PATH)
     log_wide["_splunk_key"] = log_wide["sys.name"].map(normalize_device)
     log_wide = log_wide.drop(columns=["sys.name"])
     log_cols = [c for c in log_wide.columns if c not in ("_splunk_key", "time_utc")]
+    splunk_time_min, splunk_time_max = log_wide["time_utc"].min(), log_wide["time_utc"].max()
 
     coverage = pd.read_csv(LOG_COVERAGE_PATH)
     coverage["_splunk_key"] = coverage["sys_name_lower"].map(normalize_device)
@@ -125,9 +139,12 @@ def merge_log_features(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
     df = df.merge(log_wide, on=["_splunk_key", "time_utc"], how="left")
 
     is_covered = df["_splunk_key"].isin(covered_keys)
+    time_in_pull_range = df["time_utc"].between(splunk_time_min, splunk_time_max)
+    fillable = is_covered & time_in_pull_range
     for c in log_cols:
-        df[c] = df[c].where(~(is_covered & df[c].isna()), 0)
-        # rows for uncovered (or unresolved) devices stay NaN (no fillna applied there)
+        df[c] = df[c].where(~(fillable & df[c].isna()), 0)
+        # rows for uncovered devices, or outside the Splunk pull's own
+        # time range, stay NaN (no fillna applied there)
     return df, log_cols
 
 
